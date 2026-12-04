@@ -38,6 +38,7 @@
 #include <node/txorphanage.h>
 #include <node/txreconciliation.h>
 #include <node/warnings.h>
+#include <policy/antispam.h>
 #include <policy/feerate.h>
 #include <policy/fees/block_policy_estimator.h>
 #include <policy/packages.h>
@@ -236,6 +237,12 @@ struct QueuedBlock {
 struct Peer {
     /** Same id as the CNode object for this peer */
     const NodeId m_id{0};
+
+    /** AMAGI relay protection: token bucket of anti-spam proof verifications (Argon2 runs) this peer may cause.
+     *  Only touched from the message handler thread. When empty, the peer's transactions are ignored (not
+     *  punished: it may be an honest busy relay) until the bucket refills. */
+    double m_amagi_pow_tokens{ANTISPAM_PEER_BURST};
+    std::chrono::steady_clock::time_point m_amagi_pow_last{std::chrono::steady_clock::now()};
 
     /** Services we offered to this peer.
      *
@@ -4770,7 +4777,30 @@ void PeerManagerImpl::ProcessMessage(Peer& peer, CNode& pfrom, const std::string
                      txid.ToString(), pfrom.LogPeer());
         }
 
+        // AMAGI relay protection: refill this peer's anti-spam verification budget. If it is used up, ignore the
+        // transaction without punishing the peer; it can still reach us later or through other peers.
+        {
+            const auto now{std::chrono::steady_clock::now()};
+            const double elapsed{std::chrono::duration<double>(now - peer.m_amagi_pow_last).count()};
+            peer.m_amagi_pow_last = now;
+            peer.m_amagi_pow_tokens = std::min(ANTISPAM_PEER_BURST, peer.m_amagi_pow_tokens + elapsed * ANTISPAM_PEER_RATE);
+        }
+        if (peer.m_amagi_pow_tokens < 1.0 && !pfrom.HasPermission(NetPermissionFlags::NoBan)) {
+            LogDebug(BCLog::MEMPOOLREJ, "ignoring tx %s from peer=%d: anti-spam verification budget used up\n",
+                     txid.ToString(), pfrom.GetId());
+            return;
+        }
+
         LOCK2(cs_main, m_tx_download_mutex);
+
+        // AMAGI: charge this peer for the proof verifications its transaction causes (cached proofs cost nothing).
+        // Everything below runs under cs_main, as does every other proof verification on the relay path, so the
+        // difference in the global counter is this peer's.
+        struct AmagiPowCharge {
+            Peer& peer;
+            const uint64_t before;
+            ~AmagiPowCharge() { peer.m_amagi_pow_tokens -= double(AntispamComputeCount() - before); }
+        } amagi_pow_charge{peer, AntispamComputeCount()};
 
         const auto& [should_validate, package_to_validate] = m_txdownloadman.ReceivedTx(pfrom.GetId(), ptx);
         if (!should_validate) {

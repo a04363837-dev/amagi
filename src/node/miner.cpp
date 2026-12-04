@@ -19,6 +19,7 @@
 #include <node/kernel_notifications.h>
 #include <node/mining_args.h>
 #include <node/mining_types.h>
+#include <policy/antispam.h>
 #include <policy/feerate.h>
 #include <policy/policy.h>
 #include <pow.h>
@@ -309,6 +310,22 @@ void BlockAssembler::addChunks()
     selected_transactions.reserve(MAX_CLUSTER_COUNT_LIMIT);
     FeePerWeight chunk_feerate;
 
+    // AMAGI anti-spam v2: a free transaction accepted into the mempool earlier may no longer be valid for this
+    // block (its anchor aged out of the window, or the adaptive bits rose). Including one would make the whole
+    // template invalid, so check every free transaction against the rules of the block being built.
+    const CBlockIndex* amagi_prev{m_chainstate.m_chain.Tip()};
+    const Consensus::Params& amagi_consensus{m_chainstate.m_chainman.GetConsensus()};
+    const unsigned int amagi_required_bits{AmagiRequiredFreeTxPowBits(amagi_prev, amagi_consensus)};
+    const auto amagi_free_tx_ok{[&](const CTransaction& tx) {
+        const std::optional<uint256> anchor{AmagiFreeTxAnchor(tx, amagi_prev, amagi_consensus)};
+        if (!anchor) return false;
+        try {
+            return FreeTxPowBitsCached(tx.GetHash().ToUint256(), *anchor) >= amagi_required_bits;
+        } catch (const std::exception&) {
+            return false;
+        }
+    }};
+
     // This fills selected_transactions
     chunk_feerate = m_mempool->GetBlockBuilderChunk(selected_transactions);
     FeePerVSize chunk_feerate_vsize = ToFeePerVSize(chunk_feerate);
@@ -332,11 +349,13 @@ void BlockAssembler::addChunks()
         // Classify each transaction by its real fee, exactly like the consensus rule.
         uint64_t chunk_priority_weight{0};
         unsigned int chunk_free_count{0};
+        bool chunk_free_invalid{false};
         for (const auto& tx : selected_transactions) {
             if (AmagiIsPriorityTx(tx.get().GetFee(), ::GetSerializeSize(TX_NO_WITNESS(tx.get().GetTx())))) {
                 chunk_priority_weight += tx.get().GetTxWeight();
             } else {
                 ++chunk_free_count;
+                if (!amagi_free_tx_ok(tx.get().GetTx())) chunk_free_invalid = true;
             }
         }
         const bool free_count_full{chunk_free_count > 0 && m_free_tx_count + chunk_free_count > AMAGI_MAX_FREE_TXS_PER_BLOCK};
@@ -344,7 +363,7 @@ void BlockAssembler::addChunks()
         const bool priority_lane_full{chunk_priority_weight > 0 && m_priority_weight + chunk_priority_weight > priority_cap};
 
         // Check to see if this chunk will fit.
-        if (priority_lane_full || free_count_full || !TestChunkBlockLimits(chunk_weight, chunk_sig_ops) || !TestChunkTransactions(selected_transactions)) {
+        if (chunk_free_invalid || priority_lane_full || free_count_full || !TestChunkBlockLimits(chunk_weight, chunk_sig_ops) || !TestChunkTransactions(selected_transactions)) {
             // This chunk won't fit, so we skip it and will try the next best one.
             m_mempool->SkipBuilderChunk();
             ++nConsecutiveFailed;

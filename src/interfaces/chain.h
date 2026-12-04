@@ -276,8 +276,9 @@ public:
     //! AMAGI: leading zero bits the local mempool requires in the anti-spam proof of a free transaction (-freetxpowbits).
     virtual unsigned int freeTxPowBits() = 0;
 
-    //! AMAGI: leading zero bits achieved by Argon2id(txid) (cached, so mempool acceptance does not recompute it).
-    virtual unsigned int freeTxPowAchievedBits(const Txid& txid) = 0;
+    //! AMAGI: leading zero bits achieved by the transaction's anti-spam proof (cached). The whole transaction is
+    //! needed because, once the anchor rule is active, the proof binds to the recent block named in nLockTime.
+    virtual unsigned int freeTxPowAchievedBits(const CTransaction& tx) = 0;
 
     //! AMAGI: grind input 0's nSequence of an unsigned transaction until its txid has `bits` leading zero bits
     //! (see GrindFreeTxPow in policy/antispam.h). Stops early on shutdown. Returns the attempts, or nullopt on failure.

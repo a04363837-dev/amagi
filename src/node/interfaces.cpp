@@ -771,16 +771,34 @@ public:
     }
     unsigned int freeTxPowBits() override
     {
-        if (!m_node.mempool) return DEFAULT_FREE_TX_POW_BITS;
-        return m_node.mempool->m_opts.free_tx_pow_bits;
+        // The higher of the local relay policy and what the next block requires (adaptive under load).
+        const unsigned int policy_bits{m_node.mempool ? m_node.mempool->m_opts.free_tx_pow_bits : DEFAULT_FREE_TX_POW_BITS};
+        LOCK(::cs_main);
+        return std::max(policy_bits, AmagiRequiredFreeTxPowBits(chainman().ActiveChain().Tip(), chainman().GetConsensus()));
     }
-    unsigned int freeTxPowAchievedBits(const Txid& txid) override
+    unsigned int freeTxPowAchievedBits(const CTransaction& tx) override
     {
-        return FreeTxPowBitsCached(txid.ToUint256());
+        std::optional<uint256> anchor;
+        {
+            LOCK(::cs_main);
+            anchor = AmagiFreeTxAnchor(tx, chainman().ActiveChain().Tip(), chainman().GetConsensus());
+        }
+        if (!anchor) return 0; // names no valid anchor for the next block: the proof is worth nothing there
+        return FreeTxPowBitsCached(tx.GetHash().ToUint256(), *anchor);
     }
     std::optional<uint64_t> grindFreeTxPow(CMutableTransaction& mtx, unsigned int bits) override
     {
-        return GrindFreeTxPow(mtx, bits, [this] { return ShutdownRequested(m_node); });
+        uint256 anchor; // null = pre-v2 (txid-only) proof
+        {
+            LOCK(::cs_main);
+            const CBlockIndex* tip{chainman().ActiveChain().Tip()};
+            if (tip && tip->nHeight + 1 >= chainman().GetConsensus().amagiAntispamAnchorHeight) {
+                // Bind the proof to the current tip and record its height in nLockTime (as a block height).
+                mtx.nLockTime = static_cast<uint32_t>(tip->nHeight);
+                anchor = tip->GetBlockHash();
+            }
+        }
+        return GrindFreeTxPow(mtx, anchor, bits, [this] { return ShutdownRequested(m_node); });
     }
     bool havePruned() override
     {

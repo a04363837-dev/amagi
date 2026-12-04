@@ -155,6 +155,35 @@ bool CheckInputScripts(const CTransaction& tx, TxValidationState& state,
                        std::vector<CScriptCheck>* pvChecks = nullptr)
                        EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
+std::optional<uint256> AmagiFreeTxAnchor(const CTransaction& tx, const CBlockIndex* prev, const Consensus::Params& params)
+{
+    if (!prev) return uint256{}; // connecting genesis: no free transactions there
+    const int height{prev->nHeight + 1};
+    if (height < params.amagiAntispamAnchorHeight) return uint256{}; // pre-v2: txid-only proof
+    if (tx.nLockTime >= LOCKTIME_THRESHOLD) return std::nullopt;    // the anchor must be a block height
+    const int anchor_height{static_cast<int>(tx.nLockTime)};
+    if (anchor_height > prev->nHeight || anchor_height < height - AMAGI_ANTISPAM_ANCHOR_WINDOW) return std::nullopt;
+    const CBlockIndex* anchor{prev->GetAncestor(anchor_height)};
+    if (!anchor) return std::nullopt;
+    return anchor->GetBlockHash();
+}
+
+unsigned int AmagiRequiredFreeTxPowBits(const CBlockIndex* prev, const Consensus::Params& params)
+{
+    if (!prev || prev->nHeight + 1 < params.amagiAntispamAnchorHeight) return AMAGI_FREE_TX_POW_BITS;
+    // Load: non-coinbase transactions in the last AMAGI_ANTISPAM_LOAD_WINDOW blocks, from the block index (nTx is
+    // set for every connected block, so all nodes agree). Missing blocks near genesis count as empty.
+    uint64_t txs{0};
+    const CBlockIndex* block{prev};
+    for (int i = 0; i < AMAGI_ANTISPAM_LOAD_WINDOW && block; ++i, block = block->pprev) {
+        if (block->nTx > 1) txs += block->nTx - 1;
+    }
+    const uint64_t avg{txs / AMAGI_ANTISPAM_LOAD_WINDOW};
+    unsigned int extra{0};
+    for (uint64_t level{AMAGI_ANTISPAM_LOAD_STEP}; avg >= level && extra < AMAGI_ANTISPAM_MAX_EXTRA_BITS; level *= 2) ++extra;
+    return AMAGI_FREE_TX_POW_BITS + extra;
+}
+
 bool CheckFinalTxAtTip(const CBlockIndex& active_chain_tip, const CTransaction& tx)
 {
     AssertLockHeld(cs_main);
@@ -1170,20 +1199,47 @@ bool MemPoolAccept::AntiSpamChecks(const ATMPArgs& args, Workspace& ws)
     // Classification uses the real fee (not prioritisetransaction deltas) so it matches the consensus rule in ConnectBlock.
     if (AmagiIsPriorityTx(ws.m_base_fees, ::GetSerializeSize(TX_NO_WITNESS(tx)))) return true;
 
+    // AMAGI anti-spam v2: the transaction will be mined at tip+1 at the earliest, so check it against the rules of
+    // that block: the proof must bind to a recent block named in nLockTime (anchor), and reach the adaptive bits.
+    const CBlockIndex* tip{m_active_chainstate.m_chain.Tip()};
+    const Consensus::Params& consensus{m_active_chainstate.m_chainman.GetConsensus()};
+    const std::optional<uint256> anchor{AmagiFreeTxAnchor(tx, tip, consensus)};
+    if (!anchor) {
+        // Not punishing: an honest transaction can simply have aged out of the window while being relayed.
+        return state.Invalid(TxValidationResult::TX_MEMPOOL_POLICY, "bad-txns-antispam-anchor",
+                             "free transaction anchor (nLockTime) is not a block within the allowed window (re-grind against a recent block)");
+    }
+    const unsigned int required_bits{AmagiRequiredFreeTxPowBits(tip, consensus)};
+
+    // AMAGI relay protection: verifying a new proof costs an Argon2 run under cs_main. Cap how many uncached
+    // proofs the node verifies per second across all peers, so a flood cannot take over the node's CPU. Proofs
+    // already verified (cached) are free and never limited. Not punishing: the sender may retry later.
+    const uint256 txid{tx.GetHash().ToUint256()};
+    if (!args.m_bypass_limits && !FreeTxPowBitsIfCached(txid, *anchor) && !AntispamRelayRateAllow()) {
+        return state.Invalid(TxValidationResult::TX_MEMPOOL_POLICY, "free-tx-rate-limited",
+                             "node is verifying free transactions at its maximum rate; retry later or pay the priority fee");
+    }
+
     unsigned int achieved;
     try {
-        achieved = FreeTxPowBitsCached(tx.GetHash().ToUint256());
+        achieved = FreeTxPowBitsCached(txid, *anchor);
     } catch (const std::exception& e) {
         // Local failure (e.g. the 4 MiB Argon2 allocation): not the sender's fault, so no consensus/punishing result.
         return state.Invalid(TxValidationResult::TX_MEMPOOL_POLICY, "free-tx-pow-error", e.what());
     }
-    // The consensus minimum is enforced even with bypass_limits (transactions re-added after a reorg): a block
-    // connected without script checks (assumevalid) did not verify the proof, and the block assembler relies on
-    // every free mempool transaction having one.
+    // The base minimum is enforced even with bypass_limits (transactions re-added after a reorg): a block
+    // connected without script checks (assumevalid) did not verify the proof.
     if (achieved < AMAGI_FREE_TX_POW_BITS) {
-        // Invalid under consensus rules: net_processing disconnects whoever relayed it (it cost us an Argon2 run).
+        // Below the base bits under every rule: net_processing disconnects whoever relayed it (it cost us an Argon2 run).
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-txns-free-tx-pow",
                              "free transaction without valid anti-spam proof of work");
+    }
+    if (achieved < required_bits) {
+        // Valid proof, but the free lane is busy and now needs more bits. Not punishing: the requirement may have
+        // risen while the transaction was being relayed.
+        return state.Invalid(TxValidationResult::TX_MEMPOOL_POLICY, "free-tx-pow-below-required",
+                             strprintf("free lane is busy: the proof needs %u leading zero bits now (has %u); re-grind or pay the priority fee",
+                                       required_bits, achieved));
     }
     if (!args.m_bypass_limits && achieved < m_pool.m_opts.free_tx_pow_bits) {
         return state.Invalid(TxValidationResult::TX_NOT_STANDARD, "free-tx-insufficient-pow",
@@ -2563,16 +2619,24 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
     std::vector<int> prevheights;
     int64_t amagi_priority_weight{0}; // AMAGI: weight of priority-lane transactions in this block
     unsigned int amagi_free_txs{0};   // AMAGI: number of free transactions in this block
+    // AMAGI anti-spam v2 anchor: once active, a free transaction's proof binds to a recent block it names in
+    // nLockTime (as a height). Returns the anchor hash (null = pre-v2, txid-only proof), or nullopt if the
+    // transaction names an invalid or out-of-window anchor (which makes the block invalid below).
+    const auto amagi_free_anchor{[&](const CTransaction& tx) -> std::optional<uint256> {
+        return AmagiFreeTxAnchor(tx, pindex->pprev, m_chainman.GetConsensus());
+    }};
+    // AMAGI anti-spam v2 adaptive difficulty: bits required for free transactions in this block.
+    const unsigned int amagi_required_bits{AmagiRequiredFreeTxPowBits(pindex->pprev, m_chainman.GetConsensus())};
     if (fScriptChecks) {
         // AMAGI: verify the anti-spam proofs of the block's transactions in parallel up front.
-        std::vector<uint256> txids;
-        txids.reserve(block.vtx.size());
+        std::vector<std::pair<uint256, uint256>> items;
+        items.reserve(block.vtx.size());
         // AMAGI (final review): warm at most AMAGI_MAX_FREE_TXS_PER_BLOCK candidates. Without this bound a block with
         // ~16k tiny free transactions made every node run ~16k Argon2 hashes here before the free-tx count rule below
         // rejected it, defeating the purpose of that cap. Candidates beyond the bound (only possible when some of the
         // first ones turn out to be paid) are still verified, serially, by the per-transaction check below, so the
         // worst case is 2 * AMAGI_MAX_FREE_TXS_PER_BLOCK Argon2 runs. Consensus is unaffected (this is only a cache).
-        for (size_t i = 1; i < block.vtx.size() && txids.size() < AMAGI_MAX_FREE_TXS_PER_BLOCK; ++i) {
+        for (size_t i = 1; i < block.vtx.size() && items.size() < AMAGI_MAX_FREE_TXS_PER_BLOCK; ++i) {
             const CTransaction& tx{*block.vtx[i]};
             // Skip transactions that clearly pay for the priority lane (inputs already known); others may be free.
             try {
@@ -2587,9 +2651,10 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
             } catch (const std::exception&) {
                 // Malformed amounts are rejected later; just warm it.
             }
-            txids.push_back(tx.GetHash().ToUint256());
+            // Skip a transaction naming an invalid anchor: it is rejected (not cached) by the per-tx check below.
+            if (const auto anchor{amagi_free_anchor(tx)}) items.emplace_back(tx.GetHash().ToUint256(), *anchor);
         }
-        WarmFreeTxPowCache(txids);
+        WarmFreeTxPowCache(items);
     }
     CAmount nFees = 0;
     int nInputs = 0;
@@ -2649,9 +2714,15 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
                 break;
             } else if (fScriptChecks) {
                 // Skipped below the assumevalid point together with script checks.
+                const auto anchor{amagi_free_anchor(tx)};
+                if (!anchor) {
+                    state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-txns-antispam-anchor",
+                                  "free transaction anchor invalid or outside window " + tx.GetHash().ToString());
+                    break;
+                }
                 bool pow_ok;
                 try {
-                    pow_ok = CheckFreeTxPowCached(tx.GetHash().ToUint256(), AMAGI_FREE_TX_POW_BITS);
+                    pow_ok = CheckFreeTxPowCached(tx.GetHash().ToUint256(), *anchor, amagi_required_bits);
                 } catch (const std::exception& e) {
                     // Argon2 failed locally (e.g. out of memory). That says nothing about the block, so it must
                     // not be marked invalid (that would split us from the network): stop with a fatal error.

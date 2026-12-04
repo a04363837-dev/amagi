@@ -1540,7 +1540,7 @@ RPCMethod sendfree()
             if (AmagiIsPriorityTx(fee, ::GetSerializeSize(TX_NO_WITNESS(*tx)))) {
                 throw JSONRPCError(RPC_WALLET_ERROR, "Internal error: the signed transaction is not a free transaction; nothing was sent");
             }
-            const unsigned int pow_bits{wallet.chain().freeTxPowAchievedBits(tx->GetHash())};
+            const unsigned int pow_bits{wallet.chain().freeTxPowAchievedBits(*tx)};
             if (pow_bits < bits) {
                 throw JSONRPCError(RPC_WALLET_ERROR, strprintf("Internal error: anti-spam proof has %u bits, %u required; nothing was sent", pow_bits, bits));
             }

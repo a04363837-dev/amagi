@@ -131,6 +131,11 @@ struct Params {
     /** AMAGI: ASERT stall rescue. A block stamped more than this many seconds after the newest of the previous 11
      *  block timestamps must use powLimit (0 = disabled). Must exceed MAX_FUTURE_BLOCK_TIME with a safe margin. */
     int64_t nASERTStallRescueTime{0};
+    /** AMAGI anti-spam v2: height from which a free transaction's memory-hard proof must bind to a recent block hash
+     *  (the "anchor", carried in nLockTime as a block height). Before this height the proof is over the txid alone
+     *  (v1), so existing chain history keeps validating unchanged. A value no block reaches (default) = not scheduled;
+     *  set it to a real future height, coordinated with miners/pools, to activate on a given network. */
+    int amagiAntispamAnchorHeight{2'000'000'000};
     int64_t nPowTargetSpacing;
     int64_t nPowTargetTimespan;
     std::chrono::seconds PowTargetSpacing() const

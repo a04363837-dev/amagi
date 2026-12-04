@@ -291,6 +291,20 @@ PackageMempoolAcceptResult ProcessNewPackage(Chainstate& active_chainstate, CTxM
 /* Mempool validation helper functions */
 
 /**
+ * AMAGI anti-spam v2: the anchor a free transaction's proof is bound to, for inclusion in the block that follows
+ * `prev`. Returns a null hash before v2 activation (txid-only proof), the anchor block's hash when the transaction
+ * names a valid recent block in nLockTime, or nullopt when it names an invalid or out-of-window one.
+ * Shared by consensus, mempool, block assembly and wallet so they can never disagree.
+ */
+std::optional<uint256> AmagiFreeTxAnchor(const CTransaction& tx, const CBlockIndex* prev, const Consensus::Params& params);
+
+/**
+ * AMAGI anti-spam v2: proof bits a free transaction must reach to be included in the block that follows `prev`.
+ * The base bits before v2 activation; afterwards rising with recent block load (adaptive difficulty).
+ */
+unsigned int AmagiRequiredFreeTxPowBits(const CBlockIndex* prev, const Consensus::Params& params);
+
+/**
  * Check if transaction will be final in the next block to be created.
  */
 bool CheckFinalTxAtTip(const CBlockIndex& active_chain_tip, const CTransaction& tx) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);

@@ -440,17 +440,20 @@ static RPCMethod grindtxpow()
 {
     return RPCMethod{"grindtxpow",
                 "AMAGI: grind the anti-spam proof of work for a free (zero-fee) transaction.\n"
-                "Varies the nSequence of the first input (relative locktime disabled) until Argon2id(txid) (4 MiB) has the\n"
-                "required number of leading zero bits. Run it BEFORE signing; with segwit inputs signing does not change the txid.",
+                "Varies the nSequence of the first input (relative locktime disabled) until the memory-hard Argon2id proof\n"
+                "(4 MiB) has the required number of leading zero bits. Once anti-spam v2 is active, the proof is bound to the\n"
+                "current tip (its height is written to nLockTime) and must be mined within 100 blocks. Run it BEFORE signing;\n"
+                "with segwit inputs signing does not change the txid.",
                 {
                     {"hexstring", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The unsigned transaction hex string"},
-                    {"bits", RPCArg::Type::NUM, RPCArg::Default{(int)DEFAULT_FREE_TX_POW_BITS}, "Leading zero bits required in the txid"},
+                    {"bits", RPCArg::Type::NUM, RPCArg::DefaultHint{"the bits the next block requires (adaptive under load)"}, "Leading zero bits required in the proof"},
                 },
                 RPCResult{
                     RPCResult::Type::OBJ, "", "",
                     {
                         {RPCResult::Type::STR_HEX, "hex", "The transaction with the proof of work"},
                         {RPCResult::Type::STR_HEX, "txid", "The resulting txid"},
+                        {RPCResult::Type::NUM, "bits", "Leading zero bits the proof was ground to"},
                         {RPCResult::Type::NUM, "attempts", "Hashes tried"},
                         {RPCResult::Type::NUM, "milliseconds", "Time spent"},
                     }
@@ -465,7 +468,21 @@ static RPCMethod grindtxpow()
         throw JSONRPCError(RPC_DESERIALIZATION_ERROR, "TX decode failed");
     }
     if (mtx.vin.empty()) throw JSONRPCError(RPC_INVALID_PARAMETER, "Transaction has no inputs");
-    const int bits = request.params[1].isNull() ? (int)DEFAULT_FREE_TX_POW_BITS : request.params[1].getInt<int>();
+    // AMAGI anti-spam v2: once active, bind the proof to the current tip and record its height in nLockTime.
+    // Without an explicit `bits`, grind to what the next block requires (adaptive under load).
+    uint256 anchor; // null = pre-v2 (txid-only) proof
+    int required_bits{(int)DEFAULT_FREE_TX_POW_BITS};
+    {
+        ChainstateManager& chainman = EnsureAnyChainman(request.context);
+        LOCK(cs_main);
+        const CBlockIndex* tip{chainman.ActiveChain().Tip()};
+        if (tip && tip->nHeight + 1 >= chainman.GetConsensus().amagiAntispamAnchorHeight) {
+            mtx.nLockTime = static_cast<uint32_t>(tip->nHeight);
+            anchor = tip->GetBlockHash();
+        }
+        required_bits = std::max<int>(required_bits, AmagiRequiredFreeTxPowBits(tip, chainman.GetConsensus()));
+    }
+    const int bits = request.params[1].isNull() ? required_bits : request.params[1].getInt<int>();
     if (bits < 0 || bits > 40) throw JSONRPCError(RPC_INVALID_PARAMETER, "bits must be between 0 and 40");
     const auto start{SteadyClock::now()};
     uint64_t attempts{0};
@@ -475,10 +492,13 @@ static RPCMethod grindtxpow()
         ++attempts;
         // AMAGI: up to 2^40 Argon2 runs could otherwise keep this RPC thread busy for years and block shutdown.
         if ((attempts & 63) == 0 && !IsRPCRunning()) throw JSONRPCError(RPC_MISC_ERROR, "Shutting down");
-        if (CheckFreeTxPow(mtx.GetHash().ToUint256(), bits)) {
+        if (CheckFreeTxPow(mtx.GetHash().ToUint256(), anchor, bits)) {
+            // Remember the proof so submitting this transaction here is never held back by the relay rate limit.
+            FreeTxPowBitsCached(mtx.GetHash().ToUint256(), anchor);
             UniValue result(UniValue::VOBJ);
             result.pushKV("hex", EncodeHexTx(CTransaction(mtx)));
             result.pushKV("txid", mtx.GetHash().GetHex());
+            result.pushKV("bits", bits);
             result.pushKV("attempts", attempts);
             result.pushKV("milliseconds", (int64_t)Ticks<std::chrono::milliseconds>(SteadyClock::now() - start));
             return result;

@@ -42,6 +42,18 @@ inline constexpr unsigned int AMAGI_FREE_TX_POW_BITS{6};
 inline constexpr unsigned int AMAGI_MAX_FREE_TXS_PER_BLOCK{4000};
 /** Maximum share (percent) of MAX_BLOCK_WEIGHT that priority-lane (paid) transactions may use in a block. */
 inline constexpr unsigned int AMAGI_PRIORITY_MAX_BLOCK_PERCENT{30};
+/** AMAGI anti-spam v2: a free transaction's anchor block (carried in nLockTime as a height) must lie within this many
+ *  blocks before the block that includes it. Older anchors are expired, so proofs cannot be precomputed in bulk and an
+ *  attacker is limited to their real-time hash power rather than a stockpile. ~50 min at 30 s blocks. */
+inline constexpr int AMAGI_ANTISPAM_ANCHOR_WINDOW{100};
+/** AMAGI anti-spam v2, adaptive difficulty: the proof bits a free transaction needs rise with recent block load.
+ *  Load = average number of non-coinbase transactions per block over the last AMAGI_ANTISPAM_LOAD_WINDOW blocks
+ *  (read from the block index, so every node computes the same value). Below AMAGI_ANTISPAM_LOAD_STEP the base
+ *  AMAGI_FREE_TX_POW_BITS apply; each doubling of the load from there adds one bit (each bit doubles the cost of a
+ *  proof), up to AMAGI_ANTISPAM_MAX_EXTRA_BITS. 250/500/1000/2000/4000+ tx per block -> +1/+2/+3/+4/+5 bits. */
+inline constexpr int AMAGI_ANTISPAM_LOAD_WINDOW{12};
+inline constexpr unsigned int AMAGI_ANTISPAM_LOAD_STEP{250};
+inline constexpr unsigned int AMAGI_ANTISPAM_MAX_EXTRA_BITS{5};
 /** A transaction is in the priority lane if it pays at least 1 satoshi per byte of its NON-WITNESS serialization.
  *  Using the non-witness size (like the txid) means a third party cannot flip a paid transaction into a
  *  "free" one, without proof, by padding its witness. The 30% quota still counts the full weight. */
