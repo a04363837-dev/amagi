@@ -42,6 +42,15 @@ void WarmFreeTxPowCache(const std::vector<std::pair<uint256, uint256>>& items);
 /** Proof bits for (txid, anchor) if already cached, without computing anything. */
 std::optional<unsigned int> FreeTxPowBitsIfCached(const uint256& txid, const uint256& anchor);
 
+/** 0.2.1: proofs of transactions accepted to the mempool, recorded with the anchor they were checked against. Lets the
+ *  mempool purge and block templates know a proof is still valid without computing anything (and without depending on
+ *  the evictable cache): if the block at the anchor height is unchanged, the proof is unchanged. */
+void AntispamRecordMempoolProof(const uint256& txid, const uint256& anchor, unsigned int bits);
+/** Recorded bits for txid if it was recorded against this exact anchor. */
+std::optional<unsigned int> AntispamMempoolProofBits(const uint256& txid, const uint256& anchor);
+/** Drop records of transactions not in keep (called by the purge with the free transactions still in the mempool). */
+void AntispamPruneMempoolProofs(const std::vector<uint256>& keep);
+
 /** Number of proof evaluations performed through the cache so far (lets net_processing charge them to peers). */
 uint64_t AntispamComputeCount();
 
@@ -59,6 +68,27 @@ static constexpr double ANTISPAM_PEER_BURST{750.0};
 
 /** Take one token from the global verification bucket; false if the node is at its maximum verification rate. */
 bool AntispamRelayRateAllow();
+
+/** 0.2.1: set by net_processing while validating a transaction from a peer whose own verification budget is used up.
+ *  Thread-local: only that validation sees it. Free transactions needing a new proof check are then refused. */
+void AntispamSetPeerBudgetExhausted(bool exhausted);
+bool AntispamPeerBudgetExhausted();
+
+/** 0.2.1: set while re-accepting the saved mempool at startup (thread-local). Proofs are still verified, but the relay
+ *  rate limits do not apply: they were dropping valid saved transactions on every restart. */
+void AntispamSetLoadingMempool(bool loading);
+bool AntispamLoadingMempool();
+
+/** 0.2.1: RAII slot for a proof search. ok() is false if AMAGI_MAX_CONCURRENT_GRINDS are already running. */
+class AntispamGrindSlot
+{
+public:
+    AntispamGrindSlot();
+    ~AntispamGrindSlot();
+    bool ok() const { return m_ok; }
+private:
+    bool m_ok;
+};
 
 /** Grind the anti-spam proof of a free transaction by varying the nSequence of input 0:
  *  nSequence = SEQUENCE_LOCKTIME_DISABLE_FLAG | n, n = 0, 1, ... < 0x7ffffffd. Bit 31 stays set (BIP68 relative

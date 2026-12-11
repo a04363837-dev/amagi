@@ -442,7 +442,7 @@ static RPCMethod grindtxpow()
                 "AMAGI: grind the anti-spam proof of work for a free (zero-fee) transaction.\n"
                 "Varies the nSequence of the first input (relative locktime disabled) until the memory-hard Argon2id proof\n"
                 "(4 MiB) has the required number of leading zero bits. Once anti-spam v2 is active, the proof is bound to the\n"
-                "current tip (its height is written to nLockTime) and must be mined within 100 blocks. Run it BEFORE signing;\n"
+                "block 6 below the current tip (its height is written to nLockTime) and must be mined within ~94 blocks. Run it BEFORE signing;\n"
                 "with segwit inputs signing does not change the txid.",
                 {
                     {"hexstring", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The unsigned transaction hex string"},
@@ -468,7 +468,7 @@ static RPCMethod grindtxpow()
         throw JSONRPCError(RPC_DESERIALIZATION_ERROR, "TX decode failed");
     }
     if (mtx.vin.empty()) throw JSONRPCError(RPC_INVALID_PARAMETER, "Transaction has no inputs");
-    // AMAGI anti-spam v2: once active, bind the proof to the current tip and record its height in nLockTime.
+    // AMAGI anti-spam v2: once active, bind the proof to a recent block (6 deep, 0.2.1) and record its height in nLockTime.
     // Without an explicit `bits`, grind to what the next block requires (adaptive under load).
     uint256 anchor; // null = pre-v2 (txid-only) proof
     int required_bits{(int)DEFAULT_FREE_TX_POW_BITS};
@@ -477,13 +477,18 @@ static RPCMethod grindtxpow()
         LOCK(cs_main);
         const CBlockIndex* tip{chainman.ActiveChain().Tip()};
         if (tip && tip->nHeight + 1 >= chainman.GetConsensus().amagiAntispamAnchorHeight) {
-            mtx.nLockTime = static_cast<uint32_t>(tip->nHeight);
-            anchor = tip->GetBlockHash();
+            // 0.2.1: anchor a few blocks below the tip so ordinary block races do not change it.
+            const CBlockIndex* a{AmagiWalletAnchor(tip)};
+            mtx.nLockTime = static_cast<uint32_t>(a->nHeight);
+            anchor = a->GetBlockHash();
         }
         required_bits = std::max<int>(required_bits, AmagiRequiredFreeTxPowBits(tip, chainman.GetConsensus()));
     }
     const int bits = request.params[1].isNull() ? required_bits : request.params[1].getInt<int>();
-    if (bits < 0 || bits > 40) throw JSONRPCError(RPC_INVALID_PARAMETER, "bits must be between 0 and 40");
+    // 0.2.1: 24 bits is ~16M Argon2 runs (hours); above that one call could hold an RPC worker for years.
+    if (bits < 0 || bits > 24) throw JSONRPCError(RPC_INVALID_PARAMETER, "bits must be between 0 and 24");
+    const AntispamGrindSlot slot;
+    if (!slot.ok()) throw JSONRPCError(RPC_MISC_ERROR, "too many anti-spam proof searches are already running; try again in a moment");
     const auto start{SteadyClock::now()};
     uint64_t attempts{0};
     // Bit 31 set = BIP68 relative locktime disabled; values stay below 0xfffffffe so the tx stays final and replaceable.
@@ -492,6 +497,9 @@ static RPCMethod grindtxpow()
         ++attempts;
         // AMAGI: up to 2^40 Argon2 runs could otherwise keep this RPC thread busy for years and block shutdown.
         if ((attempts & 63) == 0 && !IsRPCRunning()) throw JSONRPCError(RPC_MISC_ERROR, "Shutting down");
+        if ((attempts & 15) == 0 && SteadyClock::now() - start > std::chrono::seconds{AMAGI_MAX_GRIND_SECONDS}) {
+            throw JSONRPCError(RPC_MISC_ERROR, strprintf("proof search gave up after %d seconds; use fewer bits", AMAGI_MAX_GRIND_SECONDS));
+        }
         if (CheckFreeTxPow(mtx.GetHash().ToUint256(), anchor, bits)) {
             // Remember the proof so submitting this transaction here is never held back by the relay rate limit.
             FreeTxPowBitsCached(mtx.GetHash().ToUint256(), anchor);

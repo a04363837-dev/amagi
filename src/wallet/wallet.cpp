@@ -1533,6 +1533,14 @@ void CWallet::transactionRemovedFromMempool(const CTransactionRef& tx, MemPoolRe
         // https://github.com/bitcoin-core/bitcoin-devwiki/wiki/Wallet-Transaction-Conflict-Tracking
         SyncTransaction(tx, TxStateInactive{});
     }
+    // AMAGI 0.2.1: a free transaction whose anti-spam anchor aged out or was reorged away can never be mined or
+    // re-broadcast (its proof is bound to that block). Abandon it so its coins are spendable again; send it anew.
+    if (reason == MemPoolRemovalReason::STALE_FREE && it != mapWallet.end() && !it->second.InMempool() &&
+        GetTxDepthInMainChain(it->second) == 0 && !it->second.isAbandoned()) {
+        if (AbandonTransaction(it->second)) {
+            WalletLogPrintf("AMAGI: abandoned free transaction %s (anti-spam anchor no longer valid); its coins are spendable again\n", tx->GetHash().ToString());
+        }
+    }
 
     const Txid& txid = tx->GetHash();
 
@@ -1588,6 +1596,32 @@ void CWallet::blockConnected(const ChainstateRole& role, const interfaces::Block
     for (size_t index = 0; index < block.data->vtx.size(); index++) {
         wallet_updated |= SyncTransaction(block.data->vtx[index], TxStateConfirmed{block.hash, block.height, static_cast<int>(index)});
         transactionRemovedFromMempool(block.data->vtx[index], MemPoolRemovalReason::BLOCK);
+    }
+
+    // AMAGI 0.2.1: abandon our own free transactions whose anti-spam anchor aged out while they were not in the mempool
+    // (e.g. the node was restarted without its mempool): they can never be mined, and would keep their coins locked.
+    {
+        std::vector<CWalletTx*> expired;
+        for (auto& [id, wtx] : mapWallet) {
+            if (!wtx.state<TxStateInactive>() || wtx.isAbandoned() || wtx.InMempool() || wtx.IsCoinBase()) continue;
+            CAmount in{0};
+            bool all_ours{true};
+            for (const CTxIn& txin : wtx.GetTx()->vin) {
+                const auto prev{mapWallet.find(txin.prevout.hash)};
+                if (prev == mapWallet.end() || txin.prevout.n >= prev->second.GetTx()->vout.size() ||
+                    !IsMine(prev->second.GetTx()->vout[txin.prevout.n])) { all_ours = false; break; }
+                in += prev->second.GetTx()->vout[txin.prevout.n].nValue;
+            }
+            if (!all_ours) continue;
+            const CAmount fee{in - wtx.GetTx()->GetValueOut()};
+            if (AmagiIsPriorityTx(fee, ::GetSerializeSize(TX_NO_WITNESS(*wtx.GetTx())))) continue; // paid: keep Core behaviour
+            if (chain().freeTxAnchorExpired(*wtx.GetTx())) expired.push_back(&wtx);
+        }
+        for (CWalletTx* wtx : expired) {
+            if (!wtx->isAbandoned() && AbandonTransaction(*wtx)) {
+                WalletLogPrintf("AMAGI: abandoned free transaction %s (anti-spam anchor expired); its coins are spendable again\n", wtx->GetHash().ToString());
+            }
+        }
     }
 
     // Update on disk if this block resulted in us updating a tx, or periodically every 144 blocks (~1 day)

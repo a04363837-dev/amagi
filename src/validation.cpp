@@ -168,6 +168,12 @@ std::optional<uint256> AmagiFreeTxAnchor(const CTransaction& tx, const CBlockInd
     return anchor->GetBlockHash();
 }
 
+const CBlockIndex* AmagiWalletAnchor(const CBlockIndex* tip)
+{
+    if (!tip) return nullptr;
+    return tip->GetAncestor(std::max(0, tip->nHeight - (AMAGI_ANTISPAM_ANCHOR_DEPTH - 1)));
+}
+
 unsigned int AmagiRequiredFreeTxPowBits(const CBlockIndex* prev, const Consensus::Params& params)
 {
     if (!prev || prev->nHeight + 1 < params.amagiAntispamAnchorHeight) return AMAGI_FREE_TX_POW_BITS;
@@ -331,6 +337,65 @@ static bool IsCurrentForFeeEstimation(Chainstate& active_chainstate) EXCLUSIVE_L
     return true;
 }
 
+void Chainstate::AmagiPurgeStaleFreeTxs()
+{
+    // 0.2.1: after the tip changes, remove only free transactions that can never be mined again on this chain: the anchor
+    // aged out of the window, or a reorg replaced the anchor block (the proof was made against a block that is gone).
+    // A transaction that is merely below the current adaptive bits stays: the load average falls again and the miner
+    // simply skips it until then. Nothing is hashed here (this runs under cs_main): a proof recorded at acceptance against
+    // the same anchor block is still valid; a missing record means the anchor block changed.
+    // The wallet abandons transactions removed this way (STALE_FREE), so their coins become spendable again.
+    AssertLockHeld(cs_main);
+    if (!m_mempool) return;
+    const CBlockIndex* tip{m_chain.Tip()};
+    if (!tip) return;
+    const Consensus::Params& consensus{m_chainman.GetConsensus()};
+    if (tip->nHeight + 1 < consensus.amagiAntispamAnchorHeight) return; // v1: proofs do not depend on the chain
+    LOCK(m_mempool->cs);
+    std::vector<CTransactionRef> stale;
+    std::vector<uint256> keep;
+    // A reorged anchor almost always invalidates the proof (it is salted with the block), but by chance it can still
+    // match the new block. Re-check a bounded number of them, in parallel, and only for anchors at least as deep as the
+    // wallet's (honest transactions); transactions anchored near the tip are dropped without hashing, so a cheap orphan
+    // block cannot make this expensive.
+    static constexpr size_t MAX_RECHECK{200};
+    std::vector<std::pair<CTransactionRef, std::pair<uint256, uint256>>> recheck;
+    for (const auto& entry : m_mempool->entryAll()) {
+        const CTransaction& tx{entry.get().GetTx()};
+        if (AmagiIsPriorityTx(entry.get().GetFee(), ::GetSerializeSize(TX_NO_WITNESS(tx)))) continue;
+        const uint256 txid{tx.GetHash().ToUint256()};
+        const std::optional<uint256> anchor{AmagiFreeTxAnchor(tx, tip, consensus)};
+        if (!anchor) { stale.push_back(entry.get().GetSharedTx()); continue; }
+        if (AntispamMempoolProofBits(txid, *anchor) || FreeTxPowBitsIfCached(txid, *anchor)) {
+            keep.push_back(txid);
+        } else if (recheck.size() < MAX_RECHECK && tip->nHeight - static_cast<int>(tx.nLockTime) >= AMAGI_ANTISPAM_ANCHOR_DEPTH - 1) {
+            recheck.emplace_back(entry.get().GetSharedTx(), std::make_pair(txid, *anchor));
+        } else {
+            stale.push_back(entry.get().GetSharedTx());
+        }
+    }
+    if (!recheck.empty()) {
+        std::vector<std::pair<uint256, uint256>> keys;
+        keys.reserve(recheck.size());
+        for (const auto& [tx, key] : recheck) keys.push_back(key);
+        WarmFreeTxPowCache(keys);
+        for (const auto& [tx, key] : recheck) {
+            const std::optional<unsigned int> bits{FreeTxPowBitsIfCached(key.first, key.second)};
+            if (bits && *bits >= AMAGI_FREE_TX_POW_BITS) {
+                AntispamRecordMempoolProof(key.first, key.second, *bits);
+                keep.push_back(key.first);
+            } else {
+                stale.push_back(tx); // includes a local hashing failure: rare, and the purge must not hash under cs_main
+            }
+        }
+    }
+    for (const auto& tx : stale) {
+        if (m_mempool->exists(tx->GetHash())) m_mempool->removeRecursive(*tx, MemPoolRemovalReason::STALE_FREE);
+    }
+    AntispamPruneMempoolProofs(keep);
+    if (!stale.empty()) LogDebug(BCLog::MEMPOOL, "AMAGI: removed %u free transactions no longer minable at height %d\n", stale.size(), tip->nHeight + 1);
+}
+
 void Chainstate::MaybeUpdateMempoolForReorg(
     DisconnectedBlockTransactions& disconnectpool,
     bool fAddToMempool)
@@ -425,6 +490,7 @@ void Chainstate::MaybeUpdateMempoolForReorg(
     m_mempool->removeForReorg(m_chain, filter_final_and_mature);
     // Re-limit mempool size, in case we added any transactions
     LimitMempoolSize(*m_mempool, this->CoinsTip());
+    AmagiPurgeStaleFreeTxs();
 }
 
 /**
@@ -1215,7 +1281,14 @@ bool MemPoolAccept::AntiSpamChecks(const ATMPArgs& args, Workspace& ws)
     // proofs the node verifies per second across all peers, so a flood cannot take over the node's CPU. Proofs
     // already verified (cached) are free and never limited. Not punishing: the sender may retry later.
     const uint256 txid{tx.GetHash().ToUint256()};
-    if (!args.m_bypass_limits && !FreeTxPowBitsIfCached(txid, *anchor) && !AntispamRelayRateAllow()) {
+    const bool amagi_rate_limited{!args.m_bypass_limits && !AntispamLoadingMempool()};
+    if (amagi_rate_limited && !FreeTxPowBitsIfCached(txid, *anchor) && AntispamPeerBudgetExhausted()) {
+        // 0.2.1: the relaying peer used up its own verification budget. Only free transactions that would need a new
+        // Argon2 run are held back; paid transactions from that peer are still accepted.
+        return state.Invalid(TxValidationResult::TX_MEMPOOL_POLICY, "free-tx-peer-rate-limited",
+                             "the relaying peer used up its free-transaction verification budget; retry later or pay the priority fee");
+    }
+    if (amagi_rate_limited && !FreeTxPowBitsIfCached(txid, *anchor) && !AntispamRelayRateAllow()) {
         return state.Invalid(TxValidationResult::TX_MEMPOOL_POLICY, "free-tx-rate-limited",
                              "node is verifying free transactions at its maximum rate; retry later or pay the priority fee");
     }
@@ -1230,6 +1303,14 @@ bool MemPoolAccept::AntiSpamChecks(const ATMPArgs& args, Workspace& ws)
     // The base minimum is enforced even with bypass_limits (transactions re-added after a reorg): a block
     // connected without script checks (assumevalid) did not verify the proof.
     if (achieved < AMAGI_FREE_TX_POW_BITS) {
+        // 0.2.1: a v2 proof is salted with the block at its anchor height. If it fails against OUR block there, the sender
+        // may simply have been on another fork (a block race, a netsplit, a reorg of any depth), so it is not evidence of
+        // misbehaviour by itself. Reject it as policy; net_processing penalises the peer only if that peer's own best chain
+        // contains our anchor block (then it had our block and still sent a bad proof).
+        if (!anchor->IsNull()) {
+            return state.Invalid(TxValidationResult::TX_MEMPOOL_POLICY, "free-tx-pow-mismatch",
+                                 "free transaction proof does not match our block at its anchor height (other fork?); re-grind against a block on this chain");
+        }
         // Below the base bits under every rule: net_processing disconnects whoever relayed it (it cost us an Argon2 run).
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-txns-free-tx-pow",
                              "free transaction without valid anti-spam proof of work");
@@ -1246,6 +1327,7 @@ bool MemPoolAccept::AntiSpamChecks(const ATMPArgs& args, Workspace& ws)
                              strprintf("free transaction needs %u leading zero bits in its memory-hard proof of work (or pay at least %s)",
                                        m_pool.m_opts.free_tx_pow_bits, m_pool.m_opts.priority_min_feerate.ToString()));
     }
+    AntispamRecordMempoolProof(txid, *anchor, achieved);
     return true;
 }
 
@@ -3269,6 +3351,7 @@ bool Chainstate::ConnectTip(
         m_chainman.m_options.signals->MempoolTransactionsRemovedForBlock(block_to_connect, std::move(txs_removed_for_block), pindexNew->nHeight);
     }
     UpdateTip(pindexNew);
+    if (m_mempool && !m_amagi_in_reorg && !m_chainman.IsInitialBlockDownload()) AmagiPurgeStaleFreeTxs();
 
     const auto time_6{SteadyClock::now()};
     m_chainman.time_post_connect += time_6 - time_5;
@@ -3418,7 +3501,9 @@ bool Chainstate::ActivateBestChainStep(BlockValidationState& state, CBlockIndex&
         }
         nHeight = nTargetHeight;
 
-        // Connect new blocks.
+        // Connect new blocks. 0.2.1: during a reorg, intermediate tips are lower than the final one, so the free-tx purge
+        // would judge mempool anchors against the wrong chain; it runs once at the end (MaybeUpdateMempoolForReorg).
+        m_amagi_in_reorg = fBlocksDisconnected;
         for (CBlockIndex* pindexConnect : vpindexToConnect | std::views::reverse) {
             if (!ConnectTip(state, pindexConnect, pindexConnect == &index_most_work ? pblock : std::shared_ptr<const CBlock>(), connected_blocks, disconnectpool)) {
                 if (state.IsInvalid()) {
@@ -3434,6 +3519,7 @@ bool Chainstate::ActivateBestChainStep(BlockValidationState& state, CBlockIndex&
                     // A system error occurred (disk space, database error, ...).
                     // Make the mempool consistent with the current tip, just in case
                     // any observers try to use it before shutdown.
+                    m_amagi_in_reorg = false;
                     MaybeUpdateMempoolForReorg(disconnectpool, false);
                     return false;
                 }
@@ -3448,6 +3534,7 @@ bool Chainstate::ActivateBestChainStep(BlockValidationState& state, CBlockIndex&
         }
     }
 
+    m_amagi_in_reorg = false;
     if (fBlocksDisconnected) {
         // If any blocks were disconnected, disconnectpool may be non empty.  Add
         // any disconnected transactions back to the mempool.

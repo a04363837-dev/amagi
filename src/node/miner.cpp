@@ -319,11 +319,13 @@ void BlockAssembler::addChunks()
     const auto amagi_free_tx_ok{[&](const CTransaction& tx) {
         const std::optional<uint256> anchor{AmagiFreeTxAnchor(tx, amagi_prev, amagi_consensus)};
         if (!anchor) return false;
-        try {
-            return FreeTxPowBitsCached(tx.GetHash().ToUint256(), *anchor) >= amagi_required_bits;
-        } catch (const std::exception&) {
-            return false;
-        }
+        // 0.2.1: never compute a proof here (this runs under cs_main for every template). Proofs of mempool transactions
+        // are verified on acceptance and re-warmed in parallel after every tip change; one that is not cached is left out
+        // of this template and will be eligible for the next.
+        const uint256 txid{tx.GetHash().ToUint256()};
+        std::optional<unsigned int> bits{AntispamMempoolProofBits(txid, *anchor)};
+        if (!bits) bits = FreeTxPowBitsIfCached(txid, *anchor);
+        return bits && *bits >= amagi_required_bits;
     }};
 
     // This fills selected_transactions
@@ -355,10 +357,18 @@ void BlockAssembler::addChunks()
                 chunk_priority_weight += tx.get().GetTxWeight();
             } else {
                 ++chunk_free_count;
-                if (!amagi_free_tx_ok(tx.get().GetTx())) chunk_free_invalid = true;
             }
         }
         const bool free_count_full{chunk_free_count > 0 && m_free_tx_count + chunk_free_count > AMAGI_MAX_FREE_TXS_PER_BLOCK};
+        if (chunk_free_count > 0 && !free_count_full) {
+            for (const auto& tx : selected_transactions) {
+                if (!AmagiIsPriorityTx(tx.get().GetFee(), ::GetSerializeSize(TX_NO_WITNESS(tx.get().GetTx()))) &&
+                    !amagi_free_tx_ok(tx.get().GetTx())) {
+                    chunk_free_invalid = true;
+                    break;
+                }
+            }
+        }
         const uint64_t priority_cap{std::min<uint64_t>(uint64_t(*m_options.block_max_weight), MAX_BLOCK_WEIGHT) * AMAGI_PRIORITY_MAX_BLOCK_PERCENT / 100};
         const bool priority_lane_full{chunk_priority_weight > 0 && m_priority_weight + chunk_priority_weight > priority_cap};
 

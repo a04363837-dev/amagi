@@ -46,6 +46,18 @@ inline constexpr unsigned int AMAGI_PRIORITY_MAX_BLOCK_PERCENT{30};
  *  blocks before the block that includes it. Older anchors are expired, so proofs cannot be precomputed in bulk and an
  *  attacker is limited to their real-time hash power rather than a stockpile. ~50 min at 30 s blocks. */
 inline constexpr int AMAGI_ANTISPAM_ANCHOR_WINDOW{100};
+/** Wallets bind free-transaction proofs to the block this many blocks deep (1 = the tip), so ordinary block races at
+ *  the tip do not change the anchor. Policy only, not consensus: any anchor in the window stays valid. (0.2.1) */
+inline constexpr int AMAGI_ANTISPAM_ANCHOR_DEPTH{6};
+/** Extra verification-budget tokens charged to a peer whose free transaction's proof does not match our block at its
+ *  anchor height while we cannot tell it was on another fork (0.2.1). Throttles junk without disconnecting. */
+inline constexpr double AMAGI_ANTISPAM_MISMATCH_TOKENS{10.0};
+/** At most this many anti-spam proof searches (grindtxpow / sendfree) run at once, so RPC workers stay free for
+ *  other calls, including `stop` (0.2.1). */
+inline constexpr int AMAGI_MAX_CONCURRENT_GRINDS{4};
+/** 0.2.1: a proof search waits up to this long for a free slot, and gives up after AMAGI_MAX_GRIND_SECONDS. */
+static constexpr int AMAGI_GRIND_SLOT_WAIT_SECONDS{30};
+static constexpr int AMAGI_MAX_GRIND_SECONDS{600};
 /** AMAGI anti-spam v2, adaptive difficulty: the proof bits a free transaction needs rise with recent block load.
  *  Load = average number of non-coinbase transactions per block over the last AMAGI_ANTISPAM_LOAD_WINDOW blocks
  *  (read from the block index, so every node computes the same value). Below AMAGI_ANTISPAM_LOAD_STEP the base

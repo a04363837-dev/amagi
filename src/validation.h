@@ -302,6 +302,9 @@ std::optional<uint256> AmagiFreeTxAnchor(const CTransaction& tx, const CBlockInd
  * AMAGI anti-spam v2: proof bits a free transaction must reach to be included in the block that follows `prev`.
  * The base bits before v2 activation; afterwards rising with recent block load (adaptive difficulty).
  */
+/** Block a wallet should bind a new free-transaction proof to: AMAGI_ANTISPAM_ANCHOR_DEPTH blocks deep (0.2.1). */
+const CBlockIndex* AmagiWalletAnchor(const CBlockIndex* tip);
+
 unsigned int AmagiRequiredFreeTxPowBits(const CBlockIndex* prev, const Consensus::Params& params);
 
 /**
@@ -903,6 +906,11 @@ protected:
      * Passing fAddToMempool=false will skip trying to add the transactions back,
      * and instead just erase from the mempool as needed.
      */
+    /** AMAGI 0.2.1: drop free transactions that can never be mined again on this chain (anchor aged out or reorged away). */
+    void AmagiPurgeStaleFreeTxs() EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    /** AMAGI 0.2.1: set while ActivateBestChainStep connects the blocks of a reorg (no purge at intermediate tips). */
+    bool m_amagi_in_reorg GUARDED_BY(::cs_main){false};
+
     void MaybeUpdateMempoolForReorg(
         DisconnectedBlockTransactions& disconnectpool,
         bool fAddToMempool) EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_mempool->cs);

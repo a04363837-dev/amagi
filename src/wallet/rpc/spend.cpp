@@ -1338,7 +1338,7 @@ RPCMethod sendfree()
         "sendfree",
         "AMAGI: send a FREE transaction (zero fee).\n"
         "The wallet funds the transaction with a zero fee rate using only native segwit coins (amg1q.../amg1p...),\n"
-        "grinds the memory-hard anti-spam proof (Argon2id of the txid, 4 MiB per attempt, by varying the nSequence of\n"
+        "grinds the memory-hard anti-spam proof (Argon2id of the txid salted with a recent block hash, 4 MiB per attempt, by varying the nSequence of\n"
         "input 0), signs it, checks that signing did not change the txid and that the proof is valid, and broadcasts it.\n"
         "Expect about 2^bits Argon2id runs: well under a second for the default. The selected coins are locked while grinding.\n"
         "If change below the dust limit has to be dropped into the fee and that makes the transaction a priority-lane one\n"
@@ -1422,8 +1422,8 @@ RPCMethod sendfree()
             unsigned int bits{min_bits};
             if (options.exists("bits")) {
                 const int requested{options["bits"].getInt<int>()};
-                if (requested < static_cast<int>(min_bits) || requested > 32) {
-                    throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("bits must be between %u (required by this node's -freetxpowbits) and 32", min_bits));
+                if (requested < static_cast<int>(min_bits) || requested > 24) {
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("bits must be between %u (required by this node's -freetxpowbits) and 24", min_bits));
                 }
                 bits = static_cast<unsigned int>(requested);
             }
@@ -1507,7 +1507,12 @@ RPCMethod sendfree()
 
             // 3. Grind the anti-spam proof on the unsigned transaction (outside cs_wallet; stops on shutdown).
             const auto grind_start{SteadyClock::now()};
-            const std::optional<uint64_t> attempts{wallet.chain().grindFreeTxPow(mtx, bits)};
+            std::optional<uint64_t> attempts;
+            try {
+                attempts = wallet.chain().grindFreeTxPow(mtx, bits);
+            } catch (const std::runtime_error& e) {
+                throw JSONRPCError(RPC_MISC_ERROR, std::string{e.what()} + ". Nothing was sent");
+            }
             const int64_t grind_ms{Ticks<std::chrono::milliseconds>(SteadyClock::now() - grind_start)};
             if (!attempts) {
                 throw JSONRPCError(RPC_MISC_ERROR, wallet.chain().shutdownRequested() ?

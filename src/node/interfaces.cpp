@@ -786,6 +786,16 @@ public:
         if (!anchor) return 0; // names no valid anchor for the next block: the proof is worth nothing there
         return FreeTxPowBitsCached(tx.GetHash().ToUint256(), *anchor);
     }
+    bool freeTxAnchorExpired(const CTransaction& tx) override
+    {
+        LOCK(::cs_main);
+        const CBlockIndex* tip{chainman().ActiveChain().Tip()};
+        if (!tip) return false;
+        const int height{tip->nHeight + 1};
+        if (height < chainman().GetConsensus().amagiAntispamAnchorHeight) return false;
+        if (tx.nLockTime >= LOCKTIME_THRESHOLD) return false;
+        return static_cast<int>(tx.nLockTime) < height - AMAGI_ANTISPAM_ANCHOR_WINDOW;
+    }
     std::optional<uint64_t> grindFreeTxPow(CMutableTransaction& mtx, unsigned int bits) override
     {
         uint256 anchor; // null = pre-v2 (txid-only) proof
@@ -793,9 +803,11 @@ public:
             LOCK(::cs_main);
             const CBlockIndex* tip{chainman().ActiveChain().Tip()};
             if (tip && tip->nHeight + 1 >= chainman().GetConsensus().amagiAntispamAnchorHeight) {
-                // Bind the proof to the current tip and record its height in nLockTime (as a block height).
-                mtx.nLockTime = static_cast<uint32_t>(tip->nHeight);
-                anchor = tip->GetBlockHash();
+                // 0.2.1: bind the proof to a block AMAGI_ANTISPAM_ANCHOR_DEPTH deep (not the tip), so an ordinary race
+                // at the tip cannot invalidate it, and record that height in nLockTime.
+                const CBlockIndex* a{AmagiWalletAnchor(tip)};
+                mtx.nLockTime = static_cast<uint32_t>(a->nHeight);
+                anchor = a->GetBlockHash();
             }
         }
         return GrindFreeTxPow(mtx, anchor, bits, [this] { return ShutdownRequested(m_node); });

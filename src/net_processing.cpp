@@ -3410,6 +3410,41 @@ std::optional<node::PackageToValidate> PeerManagerImpl::ProcessInvalidTx(NodeId 
     if (peer && state.GetRejectReason() == "bad-txns-free-tx-pow") {
         Misbehaving(*peer, "free transaction without valid anti-spam proof of work");
     }
+    // 0.2.1: a v2 proof that does not match our block at its anchor height. If the peer's best known chain contains that
+    // same block of ours, it had our anchor and still sent a bad proof: misbehaviour. Otherwise it may be on another fork
+    // (race, netsplit, reorg of any depth): no penalty, but charge its verification budget so junk is throttled.
+    if (peer && state.GetRejectReason() == "free-tx-pow-mismatch") {
+        LOCK(cs_main);
+        const int anchor_height{static_cast<int>(ptx->nLockTime)};
+        const CBlockIndex* ours{m_chainman.ActiveChain()[anchor_height]};
+        const CNodeState* nodestate{State(nodeid)};
+        const CBlockIndex* best{nodestate ? nodestate->pindexBestKnownBlock : nullptr};
+        const CBlockIndex* theirs{best && best->nHeight >= anchor_height ? best->GetAncestor(anchor_height) : nullptr};
+        // A reorg deeper than the wallet anchor depth replaces the block at the anchor height: a tx ground before it
+        // against the now-stale block is honest (0.2.0 peers never purge such txs). Before penalising, check the proof
+        // against any other block we know at that height; at most a few Argon2 runs, and only on this rare path.
+        bool matches_stale{false};
+        if (ours && theirs == ours) {
+            int checked{0};
+            const uint256 txid{ptx->GetHash().ToUint256()};
+            for (const auto& [hash, index] : m_chainman.m_blockman.m_block_index) {
+                if (index.nHeight != anchor_height || &index == ours) continue;
+                if (++checked > 4) break;
+                try {
+                    if (FreeTxPowBitsCached(txid, hash) >= AMAGI_FREE_TX_POW_BITS) { matches_stale = true; break; }
+                } catch (const std::exception&) {
+                    matches_stale = true; // local failure: never punish on it
+                    break;
+                }
+            }
+        }
+        LogDebug(BCLog::MEMPOOLREJ, "amagi mismatch peer=%d h=%d ours=%d theirs_eq=%d stale_match=%d\n", nodeid, anchor_height, ours != nullptr, theirs == ours, matches_stale);
+        if (ours && theirs == ours && !matches_stale) {
+            Misbehaving(*peer, "free transaction proof invalid for an anchor block the peer has");
+        } else {
+            peer->m_amagi_pow_tokens -= AMAGI_ANTISPAM_MISMATCH_TOKENS;
+        }
+    }
 
     const auto& [add_extra_compact_tx, unique_parents, package_to_validate] = m_txdownloadman.MempoolRejectedTx(ptx, state, nodeid, first_time_failure);
 
@@ -3508,7 +3543,20 @@ bool PeerManagerImpl::ProcessOrphanTx(Peer& peer)
     LOCK2(::cs_main, m_tx_download_mutex);
 
     while (CTransactionRef porphanTx = m_txdownloadman.GetTxToReconsider(peer.m_id)) {
+        // 0.2.1: orphans are validated here, outside the TX-message handler: apply and charge the same per-peer budget.
+        struct AmagiOrphanBudget {
+            Peer& peer;
+            const uint64_t before{AntispamComputeCount()};
+            explicit AmagiOrphanBudget(Peer& p) : peer{p} { AntispamSetPeerBudgetExhausted(peer.m_amagi_pow_tokens < 1.0); }
+            ~AmagiOrphanBudget()
+            {
+                AntispamSetPeerBudgetExhausted(false);
+                peer.m_amagi_pow_tokens -= double(AntispamComputeCount() - before);
+            }
+        };
+        std::optional<AmagiOrphanBudget> amagi_orphan_budget{std::in_place, peer};
         const MempoolAcceptResult result = m_chainman.ProcessTransaction(porphanTx);
+        amagi_orphan_budget.reset();
         const TxValidationState& state = result.m_state;
         const Txid& orphanHash = porphanTx->GetHash();
         const Wtxid& orphan_wtxid = porphanTx->GetWitnessHash();
@@ -4785,11 +4833,13 @@ void PeerManagerImpl::ProcessMessage(Peer& peer, CNode& pfrom, const std::string
             peer.m_amagi_pow_last = now;
             peer.m_amagi_pow_tokens = std::min(ANTISPAM_PEER_BURST, peer.m_amagi_pow_tokens + elapsed * ANTISPAM_PEER_RATE);
         }
-        if (peer.m_amagi_pow_tokens < 1.0 && !pfrom.HasPermission(NetPermissionFlags::NoBan)) {
-            LogDebug(BCLog::MEMPOOLREJ, "ignoring tx %s from peer=%d: anti-spam verification budget used up\n",
-                     txid.ToString(), pfrom.GetId());
-            return;
-        }
+        // 0.2.1: an exhausted budget no longer drops the transaction outright (that also dropped paid ones). Validation
+        // refuses only free transactions that would need a new proof check; paid and already-verified ones go through.
+        const bool amagi_budget_exhausted{peer.m_amagi_pow_tokens < 1.0 && !pfrom.HasPermission(NetPermissionFlags::NoBan)};
+        struct AmagiBudgetFlag {
+            explicit AmagiBudgetFlag(bool on) { AntispamSetPeerBudgetExhausted(on); }
+            ~AmagiBudgetFlag() { AntispamSetPeerBudgetExhausted(false); }
+        } amagi_budget_flag{amagi_budget_exhausted};
 
         LOCK2(cs_main, m_tx_download_mutex);
 

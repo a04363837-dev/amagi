@@ -17,6 +17,7 @@ enum class MemPoolRemovalReason {
     BLOCK,       //!< Removed for block
     CONFLICT,    //!< Removed for conflict with in-block transaction
     REPLACED,    //!< Removed for replacement
+    STALE_FREE,  //!< AMAGI: free transaction whose anti-spam anchor aged out or was reorged away (can never be mined)
 };
 
 std::string RemovalReasonToString(const MemPoolRemovalReason& r) noexcept;

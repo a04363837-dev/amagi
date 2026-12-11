@@ -4,6 +4,8 @@
 
 #include <node/mempool_persist.h>
 
+#include <policy/antispam.h>
+
 #include <clientversion.h>
 #include <consensus/amount.h>
 #include <primitives/transaction.h>
@@ -53,6 +55,8 @@ bool LoadMempool(CTxMemPool& pool, const fs::path& load_path, Chainstate& active
     int64_t count = 0;
     int64_t expired = 0;
     int64_t failed = 0;
+    int amagi_bad_proofs = 0;
+    static constexpr int AMAGI_LOAD_MAX_BAD_PROOFS{200};
     int64_t already_there = 0;
     int64_t unbroadcast = 0;
     const auto now{NodeClock::now()};
@@ -102,7 +106,19 @@ bool LoadMempool(CTxMemPool& pool, const fs::path& load_path, Chainstate& active
             }
             if (nTime > TicksSinceEpoch<std::chrono::seconds>(now - pool.m_opts.expiry)) {
                 LOCK(cs_main);
+                // 0.2.1: proofs are still checked, but relay rate limits are not applied, so our own saved mempool
+                // reloads in full. A file full of junk proofs (each costing an Argon2 run) loses that exemption after
+                // AMAGI_LOAD_MAX_BAD_PROOFS failed proof checks, and the normal rate limits apply to the rest.
+                struct AmagiLoading {
+                    bool on;
+                    explicit AmagiLoading(bool o) : on{o} { if (on) AntispamSetLoadingMempool(true); }
+                    ~AmagiLoading() { if (on) AntispamSetLoadingMempool(false); }
+                } amagi_loading{amagi_bad_proofs < AMAGI_LOAD_MAX_BAD_PROOFS};
+                const uint64_t amagi_computed_before{AntispamComputeCount()};
                 const auto& accepted = AcceptToMemoryPool(active_chainstate, tx, nTime, /*bypass_limits=*/false, /*test_accept=*/false);
+                if (accepted.m_result_type != MempoolAcceptResult::ResultType::VALID && AntispamComputeCount() != amagi_computed_before) {
+                    ++amagi_bad_proofs;
+                }
                 if (accepted.m_result_type == MempoolAcceptResult::ResultType::VALID) {
                     ++count;
                 } else {

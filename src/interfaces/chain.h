@@ -284,6 +284,10 @@ public:
     //! (see GrindFreeTxPow in policy/antispam.h). Stops early on shutdown. Returns the attempts, or nullopt on failure.
     virtual std::optional<uint64_t> grindFreeTxPow(CMutableTransaction& mtx, unsigned int bits) = 0;
 
+    //! AMAGI 0.2.1: true if, at the next block, the free transaction's anti-spam anchor (nLockTime) has aged out of the
+    //! window, so it can never be mined or relayed as a free transaction again.
+    virtual bool freeTxAnchorExpired(const CTransaction& tx) = 0;
+
     //! Check if any block has been pruned.
     virtual bool havePruned() = 0;
 
