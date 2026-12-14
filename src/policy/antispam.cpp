@@ -246,3 +246,10 @@ std::optional<uint64_t> GrindFreeTxPow(CMutableTransaction& mtx, const uint256& 
     }
     return std::nullopt;
 }
+
+uint64_t AmagiFreeTxSizeEstimate(const CMutableTransaction& mtx)
+{
+    const CTransaction tx{mtx};
+    if (tx.HasWitness()) return tx.ComputeTotalSize();
+    return ::GetSerializeSize(TX_NO_WITNESS(tx)) + 2 /* segwit marker and flag */ + AMAGI_FREE_TX_WITNESS_PER_INPUT_MAX * tx.vin.size();
+}

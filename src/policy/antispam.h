@@ -15,6 +15,8 @@
 
 struct CMutableTransaction;
 
+struct CMutableTransaction;
+
 /** AMAGI memory-hard anti-spam parameters (Argon2id). */
 static constexpr uint32_t ANTISPAM_ARGON2_MEMORY_KIB{4096}; //!< 4 MiB per attempt
 static constexpr uint32_t ANTISPAM_ARGON2_ITERATIONS{1};
@@ -50,6 +52,11 @@ void AntispamRecordMempoolProof(const uint256& txid, const uint256& anchor, unsi
 std::optional<unsigned int> AntispamMempoolProofBits(const uint256& txid, const uint256& anchor);
 /** Drop records of transactions not in keep (called by the purge with the free transactions still in the mempool). */
 void AntispamPruneMempoolProofs(const std::vector<uint256>& keep);
+
+/** AMAGI 0.2.2: size used to price a free transaction that may not be signed yet: its real size if it already carries
+ *  witness data, otherwise its unsigned size plus the largest witness a free input can have. Never below the real size
+ *  of the signed transaction, so a proof ground for this estimate is always enough. */
+uint64_t AmagiFreeTxSizeEstimate(const CMutableTransaction& mtx);
 
 /** Number of proof evaluations performed through the cache so far (lets net_processing charge them to peers). */
 uint64_t AntispamComputeCount();

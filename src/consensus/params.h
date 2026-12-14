@@ -136,6 +136,8 @@ struct Params {
      *  (v1), so existing chain history keeps validating unchanged. A value no block reaches (default) = not scheduled;
      *  set it to a real future height, coordinated with miners/pools, to activate on a given network. */
     int amagiAntispamAnchorHeight{2'000'000'000};
+    /** AMAGI 0.2.2: height from which free transactions are priced by size (soft fork; see AmagiFreeTxSizeExtraBits). */
+    int amagiFreeTxSizeHeight{2'000'000'000};
     int64_t nPowTargetSpacing;
     int64_t nPowTargetTimespan;
     std::chrono::seconds PowTargetSpacing() const

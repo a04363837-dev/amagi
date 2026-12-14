@@ -126,6 +126,7 @@ void BlockAssembler::resetBlock()
     nBlockWeight = *Assert(m_options.block_reserved_weight);
     m_priority_weight = 0;
     m_free_tx_count = 0;
+    m_free_tx_bytes = 0;
     nBlockSigOpsCost = m_options.coinbase_output_max_additional_sigops;
 
     // These counters do not include coinbase tx
@@ -323,9 +324,24 @@ void BlockAssembler::addChunks()
         // are verified on acceptance and re-warmed in parallel after every tip change; one that is not cached is left out
         // of this template and will be eligible for the next.
         const uint256 txid{tx.GetHash().ToUint256()};
+        // 0.2.2: priced by size (always applied here, as relay policy, so templates also satisfy the soft fork).
+        const uint64_t size{tx.ComputeTotalSize()};
+        if (size > AMAGI_FREE_TX_MAX_SIZE) return false;
+        unsigned int extra{AmagiFreeTxSizeExtraBits(size)};
+        if (amagi_prev && amagi_prev->nHeight + 1 >= amagi_consensus.amagiFreeTxSizeHeight) {
+            // Coin age as the consensus rule computes it for this block; inputs not yet confirmed (parents in the
+            // mempool, so in this block at best) count as age 0.
+            AmagiCoinAge age{size};
+            for (const CTxIn& txin : tx.vin) {
+                if (const auto coin{m_chainstate.CoinsTip().GetCoin(txin.prevout)}) {
+                    age.Add(coin->out.nValue, int64_t{amagi_prev->nHeight} + 1 - int64_t{coin->nHeight});
+                }
+            }
+            extra += age.PenaltyBits();
+        }
         std::optional<unsigned int> bits{AntispamMempoolProofBits(txid, *anchor)};
         if (!bits) bits = FreeTxPowBitsIfCached(txid, *anchor);
-        return bits && *bits >= amagi_required_bits;
+        return bits && *bits >= amagi_required_bits + extra;
     }};
 
     // This fills selected_transactions
@@ -351,15 +367,18 @@ void BlockAssembler::addChunks()
         // Classify each transaction by its real fee, exactly like the consensus rule.
         uint64_t chunk_priority_weight{0};
         unsigned int chunk_free_count{0};
+        uint64_t chunk_free_bytes{0};
         bool chunk_free_invalid{false};
         for (const auto& tx : selected_transactions) {
             if (AmagiIsPriorityTx(tx.get().GetFee(), ::GetSerializeSize(TX_NO_WITNESS(tx.get().GetTx())))) {
                 chunk_priority_weight += tx.get().GetTxWeight();
             } else {
                 ++chunk_free_count;
+                chunk_free_bytes += tx.get().GetTx().ComputeTotalSize();
             }
         }
-        const bool free_count_full{chunk_free_count > 0 && m_free_tx_count + chunk_free_count > AMAGI_MAX_FREE_TXS_PER_BLOCK};
+        const bool free_count_full{chunk_free_count > 0 && (m_free_tx_count + chunk_free_count > AMAGI_MAX_FREE_TXS_PER_BLOCK ||
+                                                            m_free_tx_bytes + chunk_free_bytes > AMAGI_MAX_FREE_TX_BYTES_PER_BLOCK)};
         if (chunk_free_count > 0 && !free_count_full) {
             for (const auto& tx : selected_transactions) {
                 if (!AmagiIsPriorityTx(tx.get().GetFee(), ::GetSerializeSize(TX_NO_WITNESS(tx.get().GetTx()))) &&
@@ -395,6 +414,7 @@ void BlockAssembler::addChunks()
             }
             m_priority_weight += chunk_priority_weight;
             m_free_tx_count += chunk_free_count;
+            m_free_tx_bytes += chunk_free_bytes;
             pblocktemplate->m_package_feerates.emplace_back(chunk_feerate_vsize);
         }
 

@@ -1275,7 +1275,26 @@ bool MemPoolAccept::AntiSpamChecks(const ATMPArgs& args, Workspace& ws)
         return state.Invalid(TxValidationResult::TX_MEMPOOL_POLICY, "bad-txns-antispam-anchor",
                              "free transaction anchor (nLockTime) is not a block within the allowed window (re-grind against a recent block)");
     }
-    const unsigned int required_bits{AmagiRequiredFreeTxPowBits(tip, consensus)};
+    // AMAGI 0.2.2: free transactions are priced by size (relay policy now, consensus from amagiFreeTxSizeHeight).
+    // Checked before any Argon2 run: an oversized free transaction costs us nothing to refuse.
+    const uint64_t amagi_size{tx.ComputeTotalSize()};
+    if (amagi_size > AMAGI_FREE_TX_MAX_SIZE) {
+        return state.Invalid(TxValidationResult::TX_NOT_STANDARD, "free-tx-too-large",
+                             strprintf("free transactions are limited to %u bytes (this one has %u); pay the priority fee to send it",
+                                       AMAGI_FREE_TX_MAX_SIZE, amagi_size));
+    }
+    unsigned int size_bits{AmagiFreeTxSizeExtraBits(amagi_size)};
+    // Coin-age pricing (from the soft fork height, policy and consensus together): young or small coins for the size
+    // need extra bits. Unconfirmed parents count as age 0.
+    if (tip && tip->nHeight + 1 >= consensus.amagiFreeTxSizeHeight) {
+        AmagiCoinAge age{amagi_size};
+        for (const CTxIn& txin : tx.vin) {
+            const Coin& coin{m_view.AccessCoin(txin.prevout)};
+            age.Add(coin.out.nValue, coin.nHeight == MEMPOOL_HEIGHT ? 0 : int64_t{tip->nHeight} + 1 - int64_t{coin.nHeight});
+        }
+        size_bits += age.PenaltyBits();
+    }
+    const unsigned int required_bits{AmagiRequiredFreeTxPowBits(tip, consensus) + size_bits};
 
     // AMAGI relay protection: verifying a new proof costs an Argon2 run under cs_main. Cap how many uncached
     // proofs the node verifies per second across all peers, so a flood cannot take over the node's CPU. Proofs
@@ -1319,8 +1338,8 @@ bool MemPoolAccept::AntiSpamChecks(const ATMPArgs& args, Workspace& ws)
         // Valid proof, but the free lane is busy and now needs more bits. Not punishing: the requirement may have
         // risen while the transaction was being relayed.
         return state.Invalid(TxValidationResult::TX_MEMPOOL_POLICY, "free-tx-pow-below-required",
-                             strprintf("free lane is busy: the proof needs %u leading zero bits now (has %u); re-grind or pay the priority fee",
-                                       required_bits, achieved));
+                             strprintf("the proof needs %u leading zero bits now (has %u: %u for the free lane load, +%u for the size (%u bytes) and coin age); re-grind, wait for the coins to age, or pay the priority fee",
+                                       required_bits, achieved, required_bits - size_bits, size_bits, amagi_size));
     }
     if (!args.m_bypass_limits && achieved < m_pool.m_opts.free_tx_pow_bits) {
         return state.Invalid(TxValidationResult::TX_NOT_STANDARD, "free-tx-insufficient-pow",
@@ -2701,6 +2720,10 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
     std::vector<int> prevheights;
     int64_t amagi_priority_weight{0}; // AMAGI: weight of priority-lane transactions in this block
     unsigned int amagi_free_txs{0};   // AMAGI: number of free transactions in this block
+    // AMAGI 0.2.2 (soft fork): free transactions priced by size, and their total size per block capped.
+    const bool amagi_size_rules{pindex->nHeight >= m_chainman.GetConsensus().amagiFreeTxSizeHeight};
+    uint64_t amagi_free_bytes{0};
+    uint64_t amagi_free_size{0};
     // AMAGI anti-spam v2 anchor: once active, a free transaction's proof binds to a recent block it names in
     // nLockTime (as a height). Returns the anchor hash (null = pre-v2, txid-only proof), or nullopt if the
     // transaction names an invalid or out-of-window anchor (which makes the block invalid below).
@@ -2794,6 +2817,14 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
                 state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-blk-free-tx-count",
                               "too many free transactions in the block");
                 break;
+            } else if (amagi_size_rules && (amagi_free_size = tx.ComputeTotalSize()) > AMAGI_FREE_TX_MAX_SIZE) {
+                state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-txns-free-tx-size",
+                              "free transaction larger than the free-transaction size limit " + tx.GetHash().ToString());
+                break;
+            } else if (amagi_size_rules && (amagi_free_bytes += amagi_free_size) > AMAGI_MAX_FREE_TX_BYTES_PER_BLOCK) {
+                state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-blk-free-tx-bytes",
+                              "free transactions exceed the per-block free size limit");
+                break;
             } else if (fScriptChecks) {
                 // Skipped below the assumevalid point together with script checks.
                 const auto anchor{amagi_free_anchor(tx)};
@@ -2803,8 +2834,18 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
                     break;
                 }
                 bool pow_ok;
+                unsigned int amagi_extra_bits{0};
+                if (amagi_size_rules) {
+                    amagi_extra_bits = AmagiFreeTxSizeExtraBits(amagi_free_size);
+                    AmagiCoinAge age{amagi_free_size};
+                    for (const CTxIn& txin : tx.vin) {
+                        const Coin& coin{view.AccessCoin(txin.prevout)};
+                        age.Add(coin.out.nValue, int64_t{pindex->nHeight} - int64_t{coin.nHeight});
+                    }
+                    amagi_extra_bits += age.PenaltyBits();
+                }
                 try {
-                    pow_ok = CheckFreeTxPowCached(tx.GetHash().ToUint256(), *anchor, amagi_required_bits);
+                    pow_ok = CheckFreeTxPowCached(tx.GetHash().ToUint256(), *anchor, amagi_required_bits + amagi_extra_bits);
                 } catch (const std::exception& e) {
                     // Argon2 failed locally (e.g. out of memory). That says nothing about the block, so it must
                     // not be marked invalid (that would split us from the network): stop with a fatal error.

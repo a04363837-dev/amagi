@@ -786,6 +786,26 @@ public:
         if (!anchor) return 0; // names no valid anchor for the next block: the proof is worth nothing there
         return FreeTxPowBitsCached(tx.GetHash().ToUint256(), *anchor);
     }
+    unsigned int freeTxAgePenaltyBits(const CTransaction& tx, uint64_t size, int extra_blocks) override
+    {
+        LOCK(::cs_main);
+        const CBlockIndex* tip{chainman().ActiveChain().Tip()};
+        if (!tip) return 0;
+        const int height{tip->nHeight + 1 + extra_blocks};
+        // Price for the rule from a little before it activates: a transaction sent just before the soft fork height may
+        // only be mined after it, and would otherwise sit unmined until its anchor expires.
+        if (height + 20 < chainman().GetConsensus().amagiFreeTxSizeHeight) return 0;
+        AmagiCoinAge age{size};
+        for (const CTxIn& txin : tx.vin) {
+            if (const auto coin{chainman().ActiveChainstate().CoinsTip().GetCoin(txin.prevout)}) {
+                age.Add(coin->out.nValue, int64_t{height} - int64_t{coin->nHeight});
+            } else {
+                // Unconfirmed parent: once it confirms (at tip+1 at the earliest) it ages from there.
+                age.Add(0, 0);
+            }
+        }
+        return age.PenaltyBits();
+    }
     bool freeTxAnchorExpired(const CTransaction& tx) override
     {
         LOCK(::cs_main);

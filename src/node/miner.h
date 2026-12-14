@@ -67,6 +67,7 @@ private:
     uint64_t nBlockWeight;
     uint64_t m_priority_weight{0}; //!< AMAGI: weight used by paid (priority lane) transactions
     unsigned int m_free_tx_count{0}; //!< AMAGI: number of free transactions in the block
+    uint64_t m_free_tx_bytes{0};     //!< AMAGI 0.2.2: total size of the free transactions in the block
     uint64_t nBlockTx;
     uint64_t nBlockSigOpsCost;
     CAmount nFees;

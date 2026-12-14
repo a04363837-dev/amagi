@@ -4,6 +4,7 @@
 
 #include <common/messages.h>
 #include <consensus/consensus.h>
+#include <policy/antispam.h>
 #include <consensus/validation.h>
 #include <core_io.h>
 #include <key_io.h>
@@ -1503,6 +1504,37 @@ RPCMethod sendfree()
                 throw JSONRPCError(RPC_WALLET_ERROR, strprintf("Error: this would not be a free transaction: change below the dust limit would be added to the fee (%s), "
                                                                "which reaches the priority-lane minimum (%d sat for this transaction). Change the amount slightly, "
                                                                "or use send/sendtoaddress to pay a fee.", FormatMoney(fee), stripped_size));
+            }
+
+            // 2b. AMAGI 0.2.2: free transactions are priced by size. The signatures are not there yet, so price the largest
+            //     size they can produce; a transaction over the free size limit must pay the priority fee instead.
+            const uint64_t amagi_size{AmagiFreeTxSizeEstimate(mtx)};
+            if (amagi_size > AMAGI_FREE_TX_MAX_SIZE) {
+                throw JSONRPCError(RPC_WALLET_ERROR, strprintf("Error: this would be a %u-byte transaction (%u inputs), and free transactions are limited to %u bytes. "
+                                                               "Send a smaller amount, or use send/sendtoaddress to pay a fee.",
+                                                               amagi_size, mtx.vin.size(), AMAGI_FREE_TX_MAX_SIZE));
+            }
+            bits += AmagiFreeTxSizeExtraBits(amagi_size);
+            // Coin-age pricing: young or small coins for this size need extra bits. Keep the proof search short (a few
+            // minutes at most): if the coins are too young, say how long to wait instead of grinding for hours.
+            static constexpr unsigned int MAX_SENDFREE_BITS{15};
+            const CTransaction amagi_unsigned{mtx};
+            const unsigned int age_bits{wallet.chain().freeTxAgePenaltyBits(amagi_unsigned, amagi_size, 0)};
+            if (bits + age_bits > std::max(MAX_SENDFREE_BITS, bits)) {
+                int wait{0};
+                for (int w : {10, 30, 60, 120, 240, 480, 960, 1920, 2880, 5760, 11520, 20160}) {
+                    if (bits + wallet.chain().freeTxAgePenaltyBits(amagi_unsigned, amagi_size, w) <= std::max(MAX_SENDFREE_BITS, bits)) { wait = w; break; }
+                }
+                throw JSONRPCError(RPC_WALLET_ERROR, wait > 0 ?
+                    strprintf("Error: the coins this transaction spends are too recent (or too small) for a free transaction of %u bytes. "
+                              "Wait about %d minutes for them to age, send a smaller amount, or use send/sendtoaddress to pay a small fee.",
+                              amagi_size, (wait + 1) / 2) :
+                    strprintf("Error: the coins this transaction spends are too small for a free transaction of %u bytes. "
+                              "Send a smaller amount, or use send/sendtoaddress to pay a small fee.", amagi_size));
+            }
+            bits += age_bits;
+            if (bits > 24) {
+                throw JSONRPCError(RPC_WALLET_ERROR, strprintf("Error: this transaction would need a %u-bit proof; use fewer bits or pay a fee", bits));
             }
 
             // 3. Grind the anti-spam proof on the unsigned transaction (outside cs_wallet; stops on shutdown).

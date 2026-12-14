@@ -484,6 +484,28 @@ static RPCMethod grindtxpow()
         }
         required_bits = std::max<int>(required_bits, AmagiRequiredFreeTxPowBits(tip, chainman.GetConsensus()));
     }
+    // 0.2.2: free transactions are priced by size (estimated with full witnesses if the transaction is not signed yet).
+    const uint64_t amagi_size{AmagiFreeTxSizeEstimate(mtx)};
+    if (amagi_size > AMAGI_FREE_TX_MAX_SIZE) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("Free transactions are limited to %u bytes and this one would have about %u once signed; "
+                                                            "pay the priority fee, or split it into smaller transactions", AMAGI_FREE_TX_MAX_SIZE, amagi_size));
+    }
+    required_bits += AmagiFreeTxSizeExtraBits(amagi_size);
+    {
+        // Coin-age pricing, as the next block would require it (inputs not in the UTXO set count as age 0).
+        ChainstateManager& chainman = EnsureAnyChainman(request.context);
+        LOCK(cs_main);
+        const CBlockIndex* tip{chainman.ActiveChain().Tip()};
+        if (tip && tip->nHeight + 1 + 20 >= chainman.GetConsensus().amagiFreeTxSizeHeight) { // priced a little early, see sendfree
+            AmagiCoinAge age{amagi_size};
+            for (const CTxIn& txin : mtx.vin) {
+                if (const auto coin{chainman.ActiveChainstate().CoinsTip().GetCoin(txin.prevout)}) {
+                    age.Add(coin->out.nValue, int64_t{tip->nHeight} + 1 - int64_t{coin->nHeight});
+                }
+            }
+            required_bits += age.PenaltyBits();
+        }
+    }
     const int bits = request.params[1].isNull() ? required_bits : request.params[1].getInt<int>();
     // 0.2.1: 24 bits is ~16M Argon2 runs (hours); above that one call could hold an RPC worker for years.
     if (bits < 0 || bits > 24) throw JSONRPCError(RPC_INVALID_PARAMETER, "bits must be between 0 and 24");
