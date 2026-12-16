@@ -34,6 +34,7 @@
 #include <node/utxo_snapshot.h>
 #include <policy/ephemeral_policy.h>
 #include <policy/antispam.h>
+#include <script/interpreter.h>
 #include <policy/policy.h>
 #include <policy/rbf.h>
 #include <policy/settings.h>
@@ -1294,6 +1295,12 @@ bool MemPoolAccept::AntiSpamChecks(const ATMPArgs& args, Workspace& ws)
         }
         size_bits += age.PenaltyBits();
     }
+    // AMAGI 0.3.0 phase 2: free use of pre-quantum keys gets gradually more expensive (moving to PQ never does).
+    if (tip) {
+        size_bits += AmagiLegacyFreeTxBits(tx, tip->nHeight + 1, consensus.amagiPQHeight, [&](size_t i) {
+            return IsAmagiPQScript(m_view.AccessCoin(tx.vin[i].prevout).out.scriptPubKey);
+        });
+    }
     const unsigned int required_bits{AmagiRequiredFreeTxPowBits(tip, consensus) + size_bits};
 
     // AMAGI relay protection: verifying a new proof costs an Argon2 run under cs_main. Cap how many uncached
@@ -2487,6 +2494,11 @@ script_verify_flags GetBlockScriptFlags(const CBlockIndex& block_index, const Ch
         flags |= SCRIPT_VERIFY_NULLDUMMY;
     }
 
+    // AMAGI 0.3.0: post-quantum outputs are enforced from amagiPQHeight.
+    if (block_index.nHeight >= chainman.GetConsensus().amagiPQHeight) {
+        flags |= SCRIPT_VERIFY_AMAGI_PQ;
+    }
+
     return flags;
 }
 
@@ -2844,6 +2856,9 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
                     }
                     amagi_extra_bits += age.PenaltyBits();
                 }
+                amagi_extra_bits += AmagiLegacyFreeTxBits(tx, pindex->nHeight, m_chainman.GetConsensus().amagiPQHeight, [&](size_t i) {
+                    return IsAmagiPQScript(view.AccessCoin(tx.vin[i].prevout).out.scriptPubKey);
+                });
                 try {
                     pow_ok = CheckFreeTxPowCached(tx.GetHash().ToUint256(), *anchor, amagi_required_bits + amagi_extra_bits);
                 } catch (const std::exception& e) {

@@ -20,6 +20,7 @@
 #include <node/mining_args.h>
 #include <node/mining_types.h>
 #include <policy/antispam.h>
+#include <script/interpreter.h>
 #include <policy/feerate.h>
 #include <policy/policy.h>
 #include <pow.h>
@@ -338,6 +339,17 @@ void BlockAssembler::addChunks()
                 }
             }
             extra += age.PenaltyBits();
+        }
+        if (amagi_prev) {
+            // 0.3.0 phase 2, as consensus computes it (parents in the mempool are looked up there).
+            extra += AmagiLegacyFreeTxBits(tx, amagi_prev->nHeight + 1, amagi_consensus.amagiPQHeight, [&](size_t i) {
+                const COutPoint& prevout{tx.vin[i].prevout};
+                if (const auto coin{m_chainstate.CoinsTip().GetCoin(prevout)}) return IsAmagiPQScript(coin->out.scriptPubKey);
+                if (const auto parent{m_mempool->get(prevout.hash)}; parent && prevout.n < parent->vout.size()) {
+                    return IsAmagiPQScript(parent->vout[prevout.n].scriptPubKey);
+                }
+                return false;
+            });
         }
         std::optional<unsigned int> bits{AntispamMempoolProofBits(txid, *anchor)};
         if (!bits) bits = FreeTxPowBitsIfCached(txid, *anchor);

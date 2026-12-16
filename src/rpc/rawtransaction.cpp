@@ -485,7 +485,23 @@ static RPCMethod grindtxpow()
         required_bits = std::max<int>(required_bits, AmagiRequiredFreeTxPowBits(tip, chainman.GetConsensus()));
     }
     // 0.2.2: free transactions are priced by size (estimated with full witnesses if the transaction is not signed yet).
-    const uint64_t amagi_size{AmagiFreeTxSizeEstimate(mtx)};
+    // 0.3.0: an unsigned post-quantum input is priced at the largest post-quantum witness (the node does not know
+    // which algorithm its key uses until it is spent).
+    const uint64_t amagi_size{[&]() {
+        ChainstateManager& chainman = EnsureAnyChainman(request.context);
+        const CTxMemPool* mempool{EnsureAnyNodeContext(request.context).mempool.get()};
+        LOCK(cs_main);
+        return AmagiFreeTxSizeEstimate(mtx, [&](size_t i) -> uint64_t {
+            const COutPoint& prevout{mtx.vin[i].prevout};
+            CScript spk;
+            if (const auto coin{chainman.ActiveChainstate().CoinsTip().GetCoin(prevout)}) {
+                spk = coin->out.scriptPubKey;
+            } else if (mempool) {
+                if (const auto parent{mempool->get(prevout.hash)}; parent && prevout.n < parent->vout.size()) spk = parent->vout[prevout.n].scriptPubKey;
+            }
+            return IsAmagiPQScript(spk) ? AmagiPQWitnessSizeMax() : AMAGI_FREE_TX_WITNESS_PER_INPUT_MAX;
+        });
+    }()};
     if (amagi_size > AMAGI_FREE_TX_MAX_SIZE) {
         throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("Free transactions are limited to %u bytes and this one would have about %u once signed; "
                                                             "pay the priority fee, or split it into smaller transactions", AMAGI_FREE_TX_MAX_SIZE, amagi_size));
@@ -504,6 +520,21 @@ static RPCMethod grindtxpow()
                 }
             }
             required_bits += age.PenaltyBits();
+        }
+        if (tip) {
+            // 0.3.0 phase 2, priced a little early too (it only grows with height). Unknown inputs count as pre-quantum.
+            const CTxMemPool* mempool{EnsureAnyNodeContext(request.context).mempool.get()};
+            const CTransaction ctx{mtx};
+            required_bits += AmagiLegacyFreeTxBits(ctx, tip->nHeight + 1 + 20, chainman.GetConsensus().amagiPQHeight, [&](size_t i) {
+                const COutPoint& prevout{ctx.vin[i].prevout};
+                if (const auto coin{chainman.ActiveChainstate().CoinsTip().GetCoin(prevout)}) return IsAmagiPQScript(coin->out.scriptPubKey);
+                if (mempool) {
+                    if (const auto parent{mempool->get(prevout.hash)}; parent && prevout.n < parent->vout.size()) {
+                        return IsAmagiPQScript(parent->vout[prevout.n].scriptPubKey);
+                    }
+                }
+                return false;
+            });
         }
     }
     const int bits = request.params[1].isNull() ? required_bits : request.params[1].getInt<int>();

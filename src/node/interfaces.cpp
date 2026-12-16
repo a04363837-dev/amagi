@@ -46,6 +46,7 @@
 #include <node/types.h>
 #include <node/warnings.h>
 #include <policy/antispam.h>
+#include <script/interpreter.h>
 #include <policy/feerate.h>
 #include <policy/fees/estimator_man.h>
 #include <policy/policy.h>
@@ -786,6 +787,7 @@ public:
         if (!anchor) return 0; // names no valid anchor for the next block: the proof is worth nothing there
         return FreeTxPowBitsCached(tx.GetHash().ToUint256(), *anchor);
     }
+    int amagiPQHeight() override { return chainman().GetConsensus().amagiPQHeight; }
     unsigned int freeTxAgePenaltyBits(const CTransaction& tx, uint64_t size, int extra_blocks) override
     {
         LOCK(::cs_main);
@@ -794,7 +796,18 @@ public:
         const int height{tip->nHeight + 1 + extra_blocks};
         // Price for the rule from a little before it activates: a transaction sent just before the soft fork height may
         // only be mined after it, and would otherwise sit unmined until its anchor expires.
-        if (height + 20 < chainman().GetConsensus().amagiFreeTxSizeHeight) return 0;
+        // 0.3.0 phase 2: pre-quantum inputs get gradually more expensive (priced a little early too; it only grows).
+        unsigned int legacy_bits{AmagiLegacyFreeTxBits(tx, height + 20, chainman().GetConsensus().amagiPQHeight, [&](size_t i) {
+            const COutPoint& prevout{tx.vin[i].prevout};
+            if (const auto coin{chainman().ActiveChainstate().CoinsTip().GetCoin(prevout)}) return IsAmagiPQScript(coin->out.scriptPubKey);
+            if (m_node.mempool) {
+                if (const auto parent{m_node.mempool->get(prevout.hash)}; parent && prevout.n < parent->vout.size()) {
+                    return IsAmagiPQScript(parent->vout[prevout.n].scriptPubKey);
+                }
+            }
+            return false;
+        })};
+        if (height + 20 < chainman().GetConsensus().amagiFreeTxSizeHeight) return legacy_bits;
         AmagiCoinAge age{size};
         for (const CTxIn& txin : tx.vin) {
             if (const auto coin{chainman().ActiveChainstate().CoinsTip().GetCoin(txin.prevout)}) {
@@ -804,7 +817,7 @@ public:
                 age.Add(0, 0);
             }
         }
-        return age.PenaltyBits();
+        return age.PenaltyBits() + legacy_bits;
     }
     bool freeTxAnchorExpired(const CTransaction& tx) override
     {

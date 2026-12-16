@@ -119,6 +119,7 @@ void ReadRegTestArgs(const ArgsManager& args, CChainParams::RegTestOptions& opti
 {
     if (auto value = args.GetBoolArg("-fastprune")) options.fastprune = *value;
     if (HasTestOption(args, "bip94")) options.enforce_bip94 = true;
+    if (const auto h{args.GetIntArg("-amagipqheight")}) options.amagi_pq_height = static_cast<int>(*h);
 
     HandleDeploymentArgs(args, options.dep_opts);
 }

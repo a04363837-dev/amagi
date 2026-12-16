@@ -8,6 +8,9 @@
 #include <primitives/transaction.h>
 #include <random.h>
 #include <consensus/consensus.h>
+#include <crypto/pq/pqsig.h>
+#include <script/interpreter.h>
+#include <serialize.h>
 
 #include <sync.h>
 
@@ -245,6 +248,43 @@ std::optional<uint64_t> GrindFreeTxPow(CMutableTransaction& mtx, const uint256& 
         if (CheckFreeTxPow(mtx.GetHash().ToUint256(), anchor, bits)) return attempts;
     }
     return std::nullopt;
+}
+
+uint64_t AmagiPQWitnessSize(uint8_t alg_byte)
+{
+    pq::Alg alg;
+    if (!pq::AlgFromByte(alg_byte, alg)) return 0;
+    const uint64_t sig{pq::SigSize(alg)};
+    const uint64_t key{1 + pq::PubKeySize(alg)};
+    return GetSizeOfCompactSize(2) + GetSizeOfCompactSize(sig) + sig + GetSizeOfCompactSize(key) + key;
+}
+
+uint64_t AmagiPQWitnessSizeMax()
+{
+    return AmagiPQWitnessSize(static_cast<uint8_t>(pq::Alg::HYBRID));
+}
+
+uint64_t AmagiFreeTxSizeEstimate(const CMutableTransaction& mtx, const std::function<uint64_t(size_t)>& witness_size)
+{
+    const CTransaction tx{mtx};
+    uint64_t size{::GetSerializeSize(TX_NO_WITNESS(tx)) + 2 /* segwit marker and flag */};
+    for (size_t i{0}; i < tx.vin.size(); ++i) {
+        size += tx.vin[i].scriptWitness.IsNull() ? witness_size(i) : ::GetSerializeSize(tx.vin[i].scriptWitness.stack);
+    }
+    return size;
+}
+
+unsigned int AmagiLegacyFreeTxBits(const CTransaction& tx, int spend_height, int pq_height, const std::function<bool(size_t)>& input_is_pq)
+{
+    if (spend_height < pq_height || spend_height - pq_height < AMAGI_PQ_LEGACY_STEP) return 0;
+    bool any_legacy{false};
+    for (size_t i{0}; i < tx.vin.size() && !any_legacy; ++i) any_legacy = !input_is_pq(i);
+    if (!any_legacy) return 0;
+    bool all_outputs_pq{!tx.vout.empty()};
+    for (const CTxOut& out : tx.vout) all_outputs_pq = all_outputs_pq && IsAmagiPQScript(out.scriptPubKey);
+    if (all_outputs_pq) return 0; // moving coins to post-quantum keys is always free of this charge
+    const int steps{(spend_height - pq_height) / AMAGI_PQ_LEGACY_STEP};
+    return std::min<unsigned int>(AMAGI_PQ_LEGACY_MAX_BITS, static_cast<unsigned int>(steps));
 }
 
 uint64_t AmagiFreeTxSizeEstimate(const CMutableTransaction& mtx)

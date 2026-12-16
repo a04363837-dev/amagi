@@ -330,10 +330,21 @@ public:
                 m_last_range_ends.emplace(desc_spkm->GetID(), desc_spkm->GetEndRange());
             }
         }
+        AddAmagiPQScripts();
+    }
+
+    //! AMAGI 0.3.0: post-quantum scripts live outside the descriptor managers; add any not yet in the filter.
+    void AddAmagiPQScripts()
+    {
+        const std::vector<CScript> scripts{m_wallet.GetAmagiPQScripts()};
+        if (scripts.size() == m_pq_scripts_added) return;
+        for (const CScript& s : scripts) m_filter_set.emplace(s.begin(), s.end());
+        m_pq_scripts_added = scripts.size();
     }
 
     void UpdateIfNeeded()
     {
+        AddAmagiPQScripts();
         // repopulate filter with new scripts if top-up has happened since last iteration
         for (const auto& [desc_spkm_id, last_range_end] : m_last_range_ends) {
             auto desc_spkm{dynamic_cast<DescriptorScriptPubKeyMan*>(m_wallet.GetScriptPubKeyMan(desc_spkm_id))};
@@ -361,6 +372,7 @@ private:
       */
     std::map<uint256, int32_t> m_last_range_ends;
     GCSFilter::ElementSet m_filter_set;
+    size_t m_pq_scripts_added{0};
 
     void AddScriptPubKeys(const DescriptorScriptPubKeyMan* desc_spkm, int32_t last_range_end = 0)
     {
@@ -637,6 +649,8 @@ bool CWallet::Unlock(const SecureString& strWalletPassphrase)
             if (Unlock(plain_master_key)) {
                 // Now that we've unlocked, upgrade the descriptor cache
                 UpgradeDescriptorCache();
+                // AMAGI 0.3.0: prepare post-quantum keys while the wallet is open, so it can give out addresses when locked.
+                TopUpAmagiPQAll();
                 return true;
             }
         }
@@ -1262,6 +1276,7 @@ bool CWallet::AddToWalletIfInvolvingMe(const CTransactionRef& ptx, const SyncTxS
 
             // loop though all outputs
             for (const CTxOut& txout: tx.vout) {
+                MarkAmagiPQUsed(txout.scriptPubKey); // AMAGI 0.3.0: also extends the post-quantum lookahead
                 for (const auto& spk_man : GetScriptPubKeyMans(txout.scriptPubKey)) {
                     for (auto &dest : spk_man->MarkUnusedAddresses(txout.scriptPubKey)) {
                         // If internal flag is not defined try to infer it from the ScriptPubKeyMan
@@ -1720,6 +1735,9 @@ bool CWallet::IsMine(const CScript& script) const
 {
     AssertLockHeld(cs_wallet);
 
+    // AMAGI 0.3.0: post-quantum keys are kept outside the descriptor managers.
+    if (m_pq_entries.contains(script)) return true;
+
     // Search the cache so that IsMine is called only on the relevant SPKMs instead of on everything in m_spk_managers
     const auto& it = m_cached_spks.find(script);
     if (it != m_cached_spks.end()) {
@@ -1941,6 +1959,9 @@ CWallet::ScanResult CWallet::ScanForWalletTransactions(const uint256& start_bloc
 
     uint256 block_hash = start_block;
     ScanResult result;
+
+    // AMAGI 0.3.0: make sure post-quantum keys (and their lookahead) exist before scanning, so a restored wallet finds them.
+    WITH_LOCK(cs_wallet, TopUpAmagiPQAll());
 
     std::unique_ptr<FastWalletRescanFilter> fast_rescan_filter;
     if (chain().hasBlockFilterIndex(BlockFilterType::BASIC)) fast_rescan_filter = std::make_unique<FastWalletRescanFilter>(*this);
@@ -2255,8 +2276,38 @@ bool CWallet::SignTransaction(CMutableTransaction& tx, const std::map<COutPoint,
         }
     }
 
-    // At this point, one input was not fully signed otherwise we would have exited already
-    return false;
+    // AMAGI 0.3.0: post-quantum inputs are signed by the wallet itself, after every other key had its turn.
+    // They always commit to the whole transaction (SIGHASH_DEFAULT).
+    LOCK(cs_wallet);
+    if (sighash != SIGHASH_DEFAULT && sighash != SIGHASH_ALL) {
+        for (size_t i{0}; i < tx.vin.size(); ++i) {
+            const auto it{coins.find(tx.vin[i].prevout)};
+            if (it != coins.end() && GetAmagiPQEntry(it->second.out.scriptPubKey)) {
+                input_errors[i] = Untranslated("Post-quantum inputs can only be signed with sighash DEFAULT/ALL");
+                return false;
+            }
+        }
+    }
+    if (!SignAmagiPQInputs(tx, coins, input_errors)) return false;
+    if (!input_errors.empty()) return false;
+    // Complete only if every input actually verifies (not just "carries something").
+    std::vector<CTxOut> spent;
+    for (const CTxIn& txin : tx.vin) {
+        const auto it{coins.find(txin.prevout)};
+        if (it == coins.end() || it->second.IsSpent()) return false;
+        spent.push_back(it->second.out);
+    }
+    const CTransaction ctx{tx};
+    PrecomputedTransactionData txdata;
+    txdata.Init(ctx, std::vector<CTxOut>{spent}, /*force=*/true);
+    for (size_t i{0}; i < tx.vin.size(); ++i) {
+        if (!VerifyScript(tx.vin[i].scriptSig, spent[i].scriptPubKey, &tx.vin[i].scriptWitness, STANDARD_SCRIPT_VERIFY_FLAGS,
+                          TransactionSignatureChecker(&ctx, i, spent[i].nValue, txdata, MissingDataBehavior::FAIL))) {
+            input_errors[i] = Untranslated("Input is not fully signed");
+            return false;
+        }
+    }
+    return true;
 }
 
 std::optional<PSBTError> CWallet::FillPSBT(PartiallySignedTransaction& psbtx, const common::PSBTFillOptions& options, bool& complete, size_t* n_signed) const
@@ -2300,6 +2351,36 @@ std::optional<PSBTError> CWallet::FillPSBT(PartiallySignedTransaction& psbtx, co
 
         if (n_signed) {
             (*n_signed) += n_signed_this_spkm;
+        }
+    }
+
+    // AMAGI 0.3.0: post-quantum inputs (SIGHASH_DEFAULT only) are signed by the wallet itself and finalized directly.
+    if (options.sign && !m_pq_entries.empty()) {
+        if (std::optional<CMutableTransaction> utx{psbtx.GetUnsignedTx()}) {
+            std::map<COutPoint, Coin> coins;
+            bool have_all{true};
+            bool any_ours{false};
+            for (size_t i{0}; i < psbtx.inputs.size() && i < utx->vin.size(); ++i) {
+                CTxOut utxo;
+                if (!psbtx.inputs[i].GetUTXO(utxo)) { have_all = false; break; }
+                coins.emplace(utx->vin[i].prevout, Coin{utxo, 1, false});
+                if (GetAmagiPQEntry(utxo.scriptPubKey) && !PSBTInputSigned(psbtx.inputs[i])) {
+                    const std::optional<int> sht{psbtx.inputs[i].sighash_type ? psbtx.inputs[i].sighash_type : options.sighash_type};
+                    if (!sht || *sht == SIGHASH_DEFAULT || *sht == SIGHASH_ALL) any_ours = true;
+                }
+            }
+            if (have_all && any_ours) {
+                std::map<int, bilingual_str> pq_errors;
+                CMutableTransaction signed_tx{*utx};
+                (void)SignAmagiPQInputs(signed_tx, coins, pq_errors);
+                for (size_t i{0}; i < psbtx.inputs.size() && i < signed_tx.vin.size(); ++i) {
+                    CTxOut utxo;
+                    if (!psbtx.inputs[i].GetUTXO(utxo) || !GetAmagiPQEntry(utxo.scriptPubKey) || PSBTInputSigned(psbtx.inputs[i])) continue;
+                    if (signed_tx.vin[i].scriptWitness.IsNull() || pq_errors.contains(static_cast<int>(i))) continue;
+                    psbtx.inputs[i].final_script_witness = signed_tx.vin[i].scriptWitness;
+                    if (n_signed) ++(*n_signed);
+                }
+            }
         }
     }
 
@@ -3395,6 +3476,9 @@ const CAddressBookData* CWallet::FindAddressBookEntry(const CTxDestination& dest
 
 void CWallet::postInitProcess()
 {
+    // AMAGI 0.3.0: an unencrypted wallet can prepare its post-quantum keys right away (an encrypted one does it on unlock).
+    WITH_LOCK(cs_wallet, TopUpAmagiPQAll());
+
     // Add wallet transactions that aren't already in a block to mempool
     // Do this here as mempool requires genesis block to be loaded
     ResubmitWalletTransactions(node::TxBroadcast::MEMPOOL_NO_BROADCAST, /*force=*/true);

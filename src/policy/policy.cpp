@@ -231,6 +231,9 @@ TxValidationState ValidateInputsStandardness(const CTransaction& tx, const CCoin
         if (whichType == TxoutType::NONSTANDARD) {
             state.Invalid(TxValidationResult::TX_INPUTS_NOT_STANDARD, "bad-txns-nonstandard-inputs", strprintf("input %u script unknown", i));
             return state;
+        } else if (whichType == TxoutType::WITNESS_UNKNOWN && IsAmagiPQScript(prev.scriptPubKey)) {
+            // AMAGI 0.3.0: post-quantum outputs are defined (SCRIPT_VERIFY_AMAGI_PQ is a standard flag).
+            continue;
         } else if (whichType == TxoutType::WITNESS_UNKNOWN) {
             // WITNESS_UNKNOWN failures are typically also caught with a policy
             // flag in the script interpreter, but it can be helpful to catch

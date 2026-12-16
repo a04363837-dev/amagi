@@ -291,6 +291,8 @@ public:
     //! AMAGI 0.2.2: extra proof bits a free transaction of `size` bytes needs for the age of the coins it spends, as the
     //! next block would require (0 before the soft fork height), if mined `extra_blocks` blocks later than that.
     virtual unsigned int freeTxAgePenaltyBits(const CTransaction& tx, uint64_t size, int extra_blocks) = 0;
+    //! AMAGI 0.3.0: height from which post-quantum outputs are enforced on this network.
+    virtual int amagiPQHeight() = 0;
 
     //! Check if any block has been pruned.
     virtual bool havePruned() = 0;

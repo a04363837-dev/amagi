@@ -146,6 +146,10 @@ enum class script_verify_flag_name : uint8_t {
     // Making unknown public key versions (in BIP 342 scripts) non-standard
     SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PUBKEYTYPE,
 
+    // AMAGI: witness version 2 with a 32-byte program is a post-quantum key
+    // (Falcon-512, ML-DSA-44 or both). Spent with exactly [signature, alg||pubkey].
+    SCRIPT_VERIFY_AMAGI_PQ,
+
     // Constants to point to the highest flag in use. Add new flags above this line.
     //
     SCRIPT_VERIFY_END_MARKER
@@ -275,6 +279,12 @@ uint256 SignatureHash(const CScript& scriptCode, const T& txTo, unsigned int nIn
 class BaseSignatureChecker
 {
 public:
+    /** AMAGI: check a post-quantum signature over this input's PQ sighash. */
+    virtual bool CheckPQSignature(uint8_t alg, std::span<const unsigned char> sig, std::span<const unsigned char> pubkey, ScriptError* serror = nullptr) const
+    {
+        return false;
+    }
+
     virtual bool CheckECDSASignature(const std::vector<unsigned char>& scriptSig, const std::vector<unsigned char>& vchPubKey, const CScript& scriptCode, SigVersion sigversion) const
     {
         return false;
@@ -330,6 +340,7 @@ public:
     GenericTransactionSignatureChecker(const T* txToIn, unsigned int nInIn, const CAmount& amountIn, const PrecomputedTransactionData& txdataIn, MissingDataBehavior mdb) : txTo(txToIn), m_mdb(mdb), nIn(nInIn), amount(amountIn), txdata(&txdataIn) {}
     bool CheckECDSASignature(const std::vector<unsigned char>& scriptSig, const std::vector<unsigned char>& vchPubKey, const CScript& scriptCode, SigVersion sigversion) const override;
     bool CheckSchnorrSignature(std::span<const unsigned char> sig, std::span<const unsigned char> pubkey, SigVersion sigversion, ScriptExecutionData& execdata, ScriptError* serror = nullptr) const override;
+    bool CheckPQSignature(uint8_t alg, std::span<const unsigned char> sig, std::span<const unsigned char> pubkey, ScriptError* serror = nullptr) const override;
     bool CheckLockTime(const CScriptNum& nLockTime) const override;
     bool CheckSequence(const CScriptNum& nSequence) const override;
 };
@@ -355,6 +366,10 @@ public:
         return m_checker.CheckSchnorrSignature(sig, pubkey, sigversion, execdata, serror);
     }
 
+    bool CheckPQSignature(uint8_t alg, std::span<const unsigned char> sig, std::span<const unsigned char> pubkey, ScriptError* serror = nullptr) const override
+    {
+        return m_checker.CheckPQSignature(alg, sig, pubkey, serror);
+    }
     bool CheckLockTime(const CScriptNum& nLockTime) const override
     {
         return m_checker.CheckLockTime(nLockTime);
@@ -385,5 +400,17 @@ int FindAndDelete(CScript& script, const CScript& b);
 const std::map<std::string, script_verify_flag_name>& ScriptFlagNamesToEnum();
 
 std::vector<std::string> GetScriptFlagNames(script_verify_flags flags);
+
+/** AMAGI post-quantum outputs (witness version 2, 32-byte program). */
+static constexpr int AMAGI_PQ_WITNESS_VERSION{2};
+static constexpr size_t AMAGI_PQ_PROGRAM_SIZE{32};
+/** The witness program committing to a PQ key: TaggedHash("AMAGI/PQKey", alg || pubkey). */
+uint256 AmagiPQProgram(std::span<const unsigned char> keydata);
+/** The 32-byte message a PQ signature signs: TaggedHash("AMAGI/PQSighash", BIP341 key-path SIGHASH_DEFAULT digest || alg).
+ *  Commits to all inputs, all spent amounts and scripts, and all outputs. */
+template <class T>
+bool AmagiPQSignatureHash(uint256& hash_out, const T& tx_to, unsigned int in_pos, uint8_t alg, const PrecomputedTransactionData& cache, MissingDataBehavior mdb);
+/** True if script is an AMAGI PQ output (OP_2 <32 bytes>). */
+bool IsAmagiPQScript(const CScript& script);
 
 #endif // BITCOIN_SCRIPT_INTERPRETER_H

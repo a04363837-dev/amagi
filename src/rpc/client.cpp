@@ -250,6 +250,7 @@ static const CRPCConvertParam vRPCConvertParams[] =
     { "lockunspent", 1, "transactions" },
     { "lockunspent", 2, "persistent" },
     { "sendfree", 0, "outputs" },
+    { "migratetopq", 1, "dry_run" },
     { "sendfree", 1, "options" },
     { "sendfree", 1, "bits" },
     { "sendfree", 1, "minconf" },

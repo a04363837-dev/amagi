@@ -59,6 +59,7 @@ const std::string WALLETDESCRIPTORCACHE{"walletdescriptorcache"};
 const std::string WALLETDESCRIPTORLHCACHE{"walletdescriptorlhcache"};
 const std::string WALLETDESCRIPTORCKEY{"walletdescriptorckey"};
 const std::string WALLETDESCRIPTORKEY{"walletdescriptorkey"};
+const std::string AMAGIPQ{"amagipq"};
 const std::string WATCHMETA{"watchmeta"};
 const std::string WATCHS{"watchs"};
 const std::unordered_set<std::string> LEGACY_TYPES{CRYPTED_KEY, CSCRIPT, DEFAULTKEY, HDCHAIN, KEYMETA, KEY, OLD_KEY, POOL, WATCHMETA, WATCHS};
@@ -239,6 +240,11 @@ bool WalletBatch::WriteCryptedDescriptorKey(const uint256& desc_id, const CPubKe
     }
     EraseIC(std::make_pair(DBKeys::WALLETDESCRIPTORKEY, std::make_pair(desc_id, pubkey)));
     return true;
+}
+
+bool WalletBatch::WriteAmagiPQEntry(const CScript& script, const AmagiPQEntry& entry)
+{
+    return WriteIC(std::make_pair(DBKeys::AMAGIPQ, script), entry);
 }
 
 bool WalletBatch::WriteDescriptor(const uint256& desc_id, const WalletDescriptor& descriptor)
@@ -1167,6 +1173,20 @@ DBErrors WalletBatch::LoadWallet(CWallet* pwallet)
 
         // Load address book
         result = std::max(LoadAddressBookRecords(pwallet, *m_batch), result);
+
+        // AMAGI 0.3.0: post-quantum keys (before transactions, so they are recognized as ours)
+        {
+            LoadResult pq_res = LoadRecords(pwallet, *m_batch, DBKeys::AMAGIPQ,
+                [] (CWallet* pwallet, DataStream& key, DataStream& value, std::string& err) EXCLUSIVE_LOCKS_REQUIRED(pwallet->cs_wallet) {
+                    CScript script;
+                    key >> script;
+                    AmagiPQEntry entry;
+                    value >> entry;
+                    pwallet->LoadAmagiPQEntry(script, entry);
+                    return DBErrors::LOAD_OK;
+                });
+            result = std::max(result, pq_res.m_result);
+        }
 
         // Load SPKMs
         result = std::max(LoadActiveSPKMs(pwallet, *m_batch), result);

@@ -5,6 +5,8 @@
 
 #include <script/interpreter.h>
 
+#include <crypto/pq/pqsig.h>
+
 #include <crypto/ripemd160.h>
 #include <crypto/sha1.h>
 #include <crypto/sha256.h>
@@ -1426,7 +1428,8 @@ void PrecomputedTransactionData::Init(const T& txTo, std::vector<CTxOut>&& spent
     for (size_t inpos = 0; inpos < txTo.vin.size() && !(uses_bip143_segwit && uses_bip341_taproot); ++inpos) {
         if (!txTo.vin[inpos].scriptWitness.IsNull()) {
             if (m_spent_outputs_ready && m_spent_outputs[inpos].scriptPubKey.size() == 2 + WITNESS_V1_TAPROOT_SIZE &&
-                m_spent_outputs[inpos].scriptPubKey[0] == OP_1) {
+                (m_spent_outputs[inpos].scriptPubKey[0] == OP_1 || m_spent_outputs[inpos].scriptPubKey[0] == OP_2)) {
+                // AMAGI: witness v2 post-quantum spends use the BIP341 digest too (see AmagiPQSignatureHash).
                 // Treat every witness-bearing spend with 34-byte scriptPubKey that starts with OP_1 as a Taproot
                 // spend. This only works if spent_outputs was provided as well, but if it wasn't, actual validation
                 // will fail anyway. Note that this branch may trigger for scriptPubKeys that aren't actually segwit
@@ -1836,6 +1839,46 @@ bool GenericTransactionSignatureChecker<T>::CheckSequence(const CScriptNum& nSeq
 }
 
 // explicit instantiation
+template <class T>
+bool AmagiPQSignatureHash(uint256& hash_out, const T& tx_to, unsigned int in_pos, uint8_t alg, const PrecomputedTransactionData& cache, MissingDataBehavior mdb)
+{
+    ScriptExecutionData execdata;
+    execdata.m_annex_init = true;
+    execdata.m_annex_present = false;
+    uint256 digest;
+    if (!SignatureHashSchnorr(digest, execdata, tx_to, in_pos, SIGHASH_DEFAULT, SigVersion::TAPROOT, cache, mdb)) return false;
+    HashWriter ss{TaggedHash("AMAGI/PQSighash")};
+    ss << digest << alg;
+    hash_out = ss.GetSHA256();
+    return true;
+}
+template bool AmagiPQSignatureHash(uint256&, const CTransaction&, unsigned int, uint8_t, const PrecomputedTransactionData&, MissingDataBehavior);
+template bool AmagiPQSignatureHash(uint256&, const CMutableTransaction&, unsigned int, uint8_t, const PrecomputedTransactionData&, MissingDataBehavior);
+
+uint256 AmagiPQProgram(std::span<const unsigned char> keydata)
+{
+    HashWriter ss{TaggedHash("AMAGI/PQKey")};
+    ss.write(std::as_bytes(keydata));
+    return ss.GetSHA256();
+}
+
+bool IsAmagiPQScript(const CScript& script)
+{
+    return script.size() == 2 + AMAGI_PQ_PROGRAM_SIZE && script[0] == OP_2 && script[1] == AMAGI_PQ_PROGRAM_SIZE;
+}
+
+template <class T>
+bool GenericTransactionSignatureChecker<T>::CheckPQSignature(uint8_t alg_byte, std::span<const unsigned char> sig, std::span<const unsigned char> pubkey, ScriptError* serror) const
+{
+    pq::Alg alg;
+    if (!pq::AlgFromByte(alg_byte, alg)) return set_error(serror, SCRIPT_ERR_PQ_UNKNOWN_ALG);
+    if (!this->txdata) return HandleMissingData(m_mdb);
+    uint256 sighash;
+    if (!AmagiPQSignatureHash(sighash, *txTo, nIn, alg_byte, *this->txdata, m_mdb)) return set_error(serror, SCRIPT_ERR_PQ_SIG);
+    if (!pq::Verify(alg, pubkey, sig, sighash)) return set_error(serror, SCRIPT_ERR_PQ_SIG);
+    return true;
+}
+
 template class GenericTransactionSignatureChecker<CTransaction>;
 template class GenericTransactionSignatureChecker<CMutableTransaction>;
 
@@ -1997,6 +2040,19 @@ static bool VerifyWitnessProgram(const CScriptWitness& witness, int witversion, 
             }
             return set_success(serror);
         }
+    } else if (witversion == AMAGI_PQ_WITNESS_VERSION && program.size() == AMAGI_PQ_PROGRAM_SIZE && !is_p2sh && (flags & SCRIPT_VERIFY_AMAGI_PQ)) {
+        // AMAGI post-quantum spend: witness is exactly [signature, alg || pubkey].
+        if (stack.size() != 2) return set_error(serror, SCRIPT_ERR_PQ_WITNESS_SIZE);
+        const valtype& sig = stack[0];
+        const valtype& keydata = stack[1];
+        if (keydata.empty()) return set_error(serror, SCRIPT_ERR_PQ_WITNESS_SIZE);
+        pq::Alg alg;
+        if (!pq::AlgFromByte(keydata[0], alg)) return set_error(serror, SCRIPT_ERR_PQ_UNKNOWN_ALG);
+        if (keydata.size() != 1 + pq::PubKeySize(alg) || sig.size() != pq::SigSize(alg)) return set_error(serror, SCRIPT_ERR_PQ_WITNESS_SIZE);
+        const uint256 commit{AmagiPQProgram(keydata)};
+        if (memcmp(commit.begin(), program.data(), AMAGI_PQ_PROGRAM_SIZE) != 0) return set_error(serror, SCRIPT_ERR_PQ_KEY_MISMATCH);
+        if (!checker.CheckPQSignature(keydata[0], sig, std::span{keydata}.subspan(1), serror)) return false;
+        return set_success(serror);
     } else if (!is_p2sh && CScript::IsPayToAnchor(witversion, program)) {
         return true;
     } else {
@@ -2198,6 +2254,7 @@ const std::map<std::string, script_verify_flag_name>& ScriptFlagNamesToEnum()
         FLAG_NAME(CONST_SCRIPTCODE),
         FLAG_NAME(TAPROOT),
         FLAG_NAME(DISCOURAGE_UPGRADABLE_PUBKEYTYPE),
+        FLAG_NAME(AMAGI_PQ),
         FLAG_NAME(DISCOURAGE_OP_SUCCESS),
         FLAG_NAME(DISCOURAGE_UPGRADABLE_TAPROOT_VERSION),
     };

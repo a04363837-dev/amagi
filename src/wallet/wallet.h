@@ -33,6 +33,7 @@
 #include <util/ui_change_type.h>
 #include <wallet/crypter.h>
 #include <wallet/db.h>
+#include <wallet/pq.h>
 #include <wallet/scriptpubkeyman.h>
 #include <wallet/transaction.h>
 #include <wallet/types.h>
@@ -440,6 +441,15 @@ private:
     //! Cache of descriptor ScriptPubKeys used for IsMine. Maps ScriptPubKey to set of spkms
     std::unordered_map<CScript, std::vector<ScriptPubKeyMan*>, SaltedSipHasher> m_cached_spks;
 
+    //! AMAGI 0.3.0: post-quantum keys of this wallet, by output script.
+    std::map<CScript, AmagiPQEntry> m_pq_entries GUARDED_BY(cs_wallet);
+    //! Next derivation index per (root descriptor, alg, internal).
+    std::map<std::tuple<uint256, uint8_t, bool>, uint32_t> m_pq_next_index GUARDED_BY(cs_wallet);
+    //! Derive the 32-byte seed of PQ key (alg, internal, index) from the HD key of descriptor root_id (wallet must be unlocked).
+    util::Result<uint256> DeriveAmagiPQSeed(const uint256& root_id, uint8_t alg, bool internal, uint32_t index) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    //! Generate and store keys until AMAGI_PQ_KEYPOOL unused ones exist for (alg, internal). Needs the wallet unlocked.
+    util::Result<void> TopUpAmagiPQ(uint8_t alg, bool internal) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+
     //! Set of both spent and unspent transaction outputs owned by this wallet
     std::unordered_map<COutPoint, WalletTXO, SaltedOutpointHasher> m_txos GUARDED_BY(cs_wallet);
 
@@ -798,6 +808,27 @@ public:
 
     util::Result<CTxDestination> GetNewDestination(OutputType type, const std::string& label);
     util::Result<CTxDestination> GetNewChangeDestination(OutputType type);
+
+    //! AMAGI 0.3.0: post-quantum keys.
+    void LoadAmagiPQEntry(const CScript& script, const AmagiPQEntry& entry) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    //! Number of post-quantum keys (including unused ones kept ready).
+    size_t AmagiPQKeyCount() const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet) { return m_pq_entries.size(); }
+    //! A new post-quantum address (alg is a pq::Alg byte). Works while locked as long as unused keys are ready.
+    util::Result<CTxDestination> GetNewAmagiPQDestination(uint8_t alg, bool internal, const std::string& label);
+    //! The next unused post-quantum change key, NOT marked used (it becomes used when a transaction paying it is added).
+    util::Result<CTxDestination> PeekAmagiPQChangeDestination(uint8_t alg);
+    //! The wallet's post-quantum key for this output script, if any.
+    const AmagiPQEntry* GetAmagiPQEntry(const CScript& script) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    //! Serialized witness size of spending this script, if it is one of our post-quantum outputs.
+    std::optional<uint64_t> AmagiPQWitnessSize(const CScript& script) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    //! Sign every input spending one of our post-quantum outputs (SIGHASH_DEFAULT only). Returns false on any failure.
+    bool SignAmagiPQInputs(CMutableTransaction& tx, const std::map<COutPoint, Coin>& coins, std::map<int, bilingual_str>& input_errors) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    //! Keep unused post-quantum keys ready (called when the wallet is unlocked; errors are ignored).
+    void TopUpAmagiPQAll() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    //! All post-quantum output scripts of this wallet (for rescan block filters).
+    std::vector<CScript> GetAmagiPQScripts() const;
+    //! A post-quantum key of ours appeared in a transaction: mark it used and keep the lookahead ahead of it.
+    void MarkAmagiPQUsed(const CScript& script) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
 
     bool IsMine(const CTxDestination& dest) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     bool IsMine(const CScript& script) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);

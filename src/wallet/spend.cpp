@@ -28,6 +28,8 @@
 #include <wallet/fees.h>
 #include <wallet/receive.h>
 #include <wallet/spend.h>
+
+#include <crypto/pq/pqsig.h>
 #include <wallet/transaction.h>
 #include <wallet/wallet.h>
 
@@ -103,8 +105,19 @@ int CalculateMaximumSignedInputSize(const CTxOut& txout, const COutPoint outpoin
     return -1;
 }
 
+/** AMAGI 0.3.0: virtual size of spending one of our post-quantum outputs, or -1 if the script is not one. */
+static int AmagiPQInputVSize(const CWallet& wallet, const CScript& script)
+{
+    LOCK(wallet.cs_wallet);
+    const auto witness{wallet.AmagiPQWitnessSize(script)};
+    if (!witness) return -1;
+    // outpoint (36) + empty scriptSig (1) + nSequence (4), at 4 weight units per byte, plus the witness.
+    return static_cast<int>(GetVirtualTransactionSize(int64_t{(36 + 1 + 4) * WITNESS_SCALE_FACTOR} + static_cast<int64_t>(*witness), 0, 0));
+}
+
 int CalculateMaximumSignedInputSize(const CTxOut& txout, const CWallet* wallet, const CCoinControl* coin_control)
 {
+    if (const int pq_size{AmagiPQInputVSize(*wallet, txout.scriptPubKey)}; pq_size != -1) return pq_size;
     const std::unique_ptr<SigningProvider> provider = wallet->GetSolvingProvider(txout.scriptPubKey);
     return CalculateMaximumSignedInputSize(txout, COutPoint(), provider.get(), wallet->CanGrindR(), coin_control);
 }
@@ -134,6 +147,14 @@ static std::optional<int64_t> GetSignedTxinWeight(const CWallet* wallet, const C
         return weight.value();
     }
 
+    // AMAGI 0.3.0: post-quantum inputs have a fixed witness per algorithm.
+    {
+        LOCK(wallet->cs_wallet);
+        if (const auto pq_witness{wallet->AmagiPQWitnessSize(txo.scriptPubKey)}) {
+            return int64_t{(36 + 1 + 4) * WITNESS_SCALE_FACTOR} + static_cast<int64_t>(*pq_witness);
+        }
+    }
+
     // Otherwise, use the maximum satisfaction size provided by the descriptor.
     std::unique_ptr<Descriptor> desc{GetDescriptor(wallet, coin_control, txo.scriptPubKey)};
     if (desc) return MaxInputWeight(*desc, {txin}, coin_control, tx_is_segwit, can_grind_r);
@@ -149,6 +170,7 @@ TxSize CalculateMaximumSignedTxSize(const CTransaction &tx, const CWallet *walle
     // Whether any input spends a witness program. Necessary to run before the next loop over the
     // inputs in order to accurately compute the compactSize length for the witness data per input.
     bool is_segwit = std::any_of(txouts.begin(), txouts.end(), [&](const CTxOut& txo) {
+        if (IsAmagiPQScript(txo.scriptPubKey)) return true; // AMAGI 0.3.0
         std::unique_ptr<Descriptor> desc{GetDescriptor(wallet, coin_control, txo.scriptPubKey)};
         if (desc) return IsSegwit(*desc);
         return false;
@@ -462,6 +484,7 @@ CoinsResult AvailableCoins(const CWallet& wallet,
         std::unique_ptr<SigningProvider> provider = wallet.GetSolvingProvider(output.scriptPubKey);
 
         int input_bytes = CalculateMaximumSignedInputSize(output, COutPoint(), provider.get(), can_grind_r, coinControl);
+        if (input_bytes == -1) input_bytes = AmagiPQInputVSize(wallet, output.scriptPubKey); // AMAGI 0.3.0
         // Because CalculateMaximumSignedInputSize infers a solvable descriptor to get the satisfaction size,
         // it is safe to assume that this input is solvable if input_bytes is greater than -1.
         bool solvable = input_bytes > -1;
@@ -1138,7 +1161,15 @@ static util::Result<CreatedTransactionResult> CreateTransactionInternal(
         // Reserve a new key pair from key pool. If it fails, provide a dummy
         // destination in case we don't need change.
         CTxDestination dest;
-        auto op_dest = reservedest.GetReservedDestination(true);
+        // AMAGI 0.3.0: once post-quantum outputs are enforced, change goes to a post-quantum (Falcon) key, so the
+        // wallet moves to quantum-safe keys by itself with every payment. Falls back to a normal key if none is ready.
+        auto op_dest{[&]() -> util::Result<CTxDestination> {
+            // An explicit change type from the caller wins.
+            if (!coin_control.m_change_type) {
+                if (auto pq_dest{wallet.PeekAmagiPQChangeDestination(static_cast<uint8_t>(pq::Alg::FALCON512))}) return *pq_dest;
+            }
+            return reservedest.GetReservedDestination(true);
+        }()};
         if (!op_dest) {
             error = _("Transaction needs a change address, but we can't generate it.") + Untranslated(" ") + util::ErrorString(op_dest);
         } else {

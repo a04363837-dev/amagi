@@ -1363,6 +1363,16 @@ RPCMethod sendfree()
                     {"minconf", RPCArg::Type::NUM, RPCArg::Default{0}, "Only use coins with at least this many confirmations."},
                     {"include_unsafe", RPCArg::Type::BOOL, RPCArg::Default{false}, "Include inputs that are not safe to spend (unconfirmed transactions from outside keys and unconfirmed replacement transactions)."},
                     {"avoid_reuse", RPCArg::Type::BOOL, RPCArg::Default{true}, "(only available if avoid_reuse wallet flag is set) Avoid spending from dirty addresses."},
+                    {"inputs", RPCArg::Type::ARR, RPCArg::Optional::OMITTED, "Spend exactly these wallet outputs (no other inputs are added).",
+                        {
+                            {"", RPCArg::Type::OBJ, RPCArg::Optional::OMITTED, "",
+                                {
+                                    {"txid", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The transaction id"},
+                                    {"vout", RPCArg::Type::NUM, RPCArg::Optional::NO, "The output number"},
+                                },
+                            },
+                        },
+                    },
                 },
                 RPCArgOptions{.oneline_description="options"}},
         },
@@ -1415,6 +1425,7 @@ RPCMethod sendfree()
                     {"minconf", UniValueType(UniValue::VNUM)},
                     {"include_unsafe", UniValueType(UniValue::VBOOL)},
                     {"avoid_reuse", UniValueType(UniValue::VBOOL)},
+                    {"inputs", UniValueType(UniValue::VARR)},
                 },
                 /*fAllowNull=*/true, /*fStrict=*/true);
 
@@ -1448,6 +1459,16 @@ RPCMethod sendfree()
                 if (coin_control.m_min_depth < 0) throw JSONRPCError(RPC_INVALID_PARAMETER, "Negative minconf");
             }
             if (options.exists("include_unsafe")) coin_control.m_include_unsafe_inputs = options["include_unsafe"].get_bool();
+            if (options.exists("inputs")) {
+                // AMAGI 0.3.0 (used by migratetopq): exactly these coins.
+                for (const UniValue& in : options["inputs"].getValues()) {
+                    const Txid txid{Txid::FromUint256(ParseHashO(in, "txid"))};
+                    const int vout{in.find_value("vout").getInt<int>()};
+                    if (vout < 0) throw JSONRPCError(RPC_INVALID_PARAMETER, "vout cannot be negative");
+                    coin_control.Select(COutPoint{txid, static_cast<uint32_t>(vout)});
+                }
+                coin_control.m_allow_other_inputs = false;
+            }
             if (options.exists("change_address")) {
                 if (options.exists("change_type")) {
                     throw JSONRPCError(RPC_INVALID_PARAMETER, "Cannot specify both change_address and change_type options");
@@ -1508,7 +1529,17 @@ RPCMethod sendfree()
 
             // 2b. AMAGI 0.2.2: free transactions are priced by size. The signatures are not there yet, so price the largest
             //     size they can produce; a transaction over the free size limit must pay the priority fee instead.
-            const uint64_t amagi_size{AmagiFreeTxSizeEstimate(mtx)};
+            // 0.3.0: post-quantum inputs have much larger witnesses; the wallet knows which key spends each input.
+            const uint64_t amagi_size{[&]() EXCLUSIVE_LOCKS_REQUIRED(!wallet.cs_wallet) {
+                LOCK(wallet.cs_wallet);
+                return AmagiFreeTxSizeEstimate(mtx, [&](size_t i) -> uint64_t {
+                    const auto txo{wallet.GetTXO(mtx.vin[i].prevout)};
+                    if (txo) {
+                        if (const auto pq{wallet.AmagiPQWitnessSize(txo->GetTxOut().scriptPubKey)}) return *pq;
+                    }
+                    return AMAGI_FREE_TX_WITNESS_PER_INPUT_MAX;
+                });
+            }()};
             if (amagi_size > AMAGI_FREE_TX_MAX_SIZE) {
                 throw JSONRPCError(RPC_WALLET_ERROR, strprintf("Error: this would be a %u-byte transaction (%u inputs), and free transactions are limited to %u bytes. "
                                                                "Send a smaller amount, or use send/sendtoaddress to pay a fee.",

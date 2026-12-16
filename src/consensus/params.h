@@ -138,6 +138,8 @@ struct Params {
     int amagiAntispamAnchorHeight{2'000'000'000};
     /** AMAGI 0.2.2: height from which free transactions are priced by size (soft fork; see AmagiFreeTxSizeExtraBits). */
     int amagiFreeTxSizeHeight{2'000'000'000};
+    /** AMAGI 0.3.0: height from which witness v2 post-quantum outputs are enforced (soft fork; see SCRIPT_VERIFY_AMAGI_PQ). */
+    int amagiPQHeight{2'000'000'000};
     int64_t nPowTargetSpacing;
     int64_t nPowTargetTimespan;
     std::chrono::seconds PowTargetSpacing() const

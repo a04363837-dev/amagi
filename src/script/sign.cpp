@@ -1057,6 +1057,20 @@ bool SignTransaction(CMutableTransaction& mtx, const SigningProvider* keystore, 
         const CScript& prevPubKey = coin->second.out.scriptPubKey;
         const CAmount& amount = coin->second.out.nValue;
 
+        // AMAGI 0.3.0: post-quantum inputs are signed only by the owning wallet (CWallet::SignAmagiPQInputs). Never touch
+        // an existing post-quantum witness here (it may be someone else's signature in a shared transaction).
+        if (IsAmagiPQScript(prevPubKey)) {
+            ScriptError pq_err{SCRIPT_ERR_OK};
+            if (!txin.scriptWitness.IsNull() &&
+                VerifyScript(txin.scriptSig, prevPubKey, &txin.scriptWitness, STANDARD_SCRIPT_VERIFY_FLAGS,
+                             TransactionSignatureChecker(&txConst, i, amount, txdata, MissingDataBehavior::FAIL), &pq_err)) {
+                input_errors.erase(i);
+            } else {
+                input_errors[i] = Untranslated("Post-quantum input not signed (only the wallet that owns it can sign it)");
+            }
+            continue;
+        }
+
         SignatureData sigdata = DataFromTransaction(mtx, i, coin->second.out);
         // Only sign SIGHASH_SINGLE if there's a corresponding output:
         if (!fHashSingle || (i < mtx.vout.size())) {

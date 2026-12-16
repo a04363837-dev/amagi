@@ -14,6 +14,7 @@
 #include <vector>
 
 struct CMutableTransaction;
+class CTransaction;
 
 struct CMutableTransaction;
 
@@ -57,6 +58,22 @@ void AntispamPruneMempoolProofs(const std::vector<uint256>& keep);
  *  witness data, otherwise its unsigned size plus the largest witness a free input can have. Never below the real size
  *  of the signed transaction, so a proof ground for this estimate is always enough. */
 uint64_t AmagiFreeTxSizeEstimate(const CMutableTransaction& mtx);
+/** AMAGI 0.3.0: same, with the witness size of each unsigned input given by the caller (wallets know which key
+ *  type spends each input; a node that does not know uses AmagiPQWitnessSizeMax() for post-quantum inputs). */
+uint64_t AmagiFreeTxSizeEstimate(const CMutableTransaction& mtx, const std::function<uint64_t(size_t)>& witness_size);
+/** Serialized witness size of a post-quantum input spent with algorithm byte alg (0 if unknown). */
+uint64_t AmagiPQWitnessSize(uint8_t alg);
+/** Largest post-quantum input witness (the hybrid Falcon + ML-DSA key). */
+uint64_t AmagiPQWitnessSizeMax();
+
+/** AMAGI 0.3.0, phase 2 of the post-quantum transition ("evolving" incentive, decided in advance):
+ *  from amagiPQHeight + AMAGI_PQ_LEGACY_STEP, a free transaction that spends at least one pre-quantum input
+ *  needs one more proof bit, and one more every AMAGI_PQ_LEGACY_STEP blocks, up to AMAGI_PQ_LEGACY_MAX_BITS.
+ *  Moving coins to post-quantum outputs (every output post-quantum) is never charged, and transactions paying
+ *  the priority fee are never affected: nobody loses access to coins, old keys just stop being free to use. */
+inline constexpr int AMAGI_PQ_LEGACY_STEP{86'400}; // ~30 days of 30-second blocks
+inline constexpr unsigned int AMAGI_PQ_LEGACY_MAX_BITS{4};
+unsigned int AmagiLegacyFreeTxBits(const CTransaction& tx, int spend_height, int pq_height, const std::function<bool(size_t)>& input_is_pq);
 
 /** Number of proof evaluations performed through the cache so far (lets net_processing charge them to peers). */
 uint64_t AntispamComputeCount();

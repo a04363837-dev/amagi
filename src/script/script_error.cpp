@@ -79,6 +79,14 @@ std::string ScriptErrorString(const ScriptError serror)
             return "OP_SUCCESSx reserved for soft-fork upgrades";
         case SCRIPT_ERR_DISCOURAGE_UPGRADABLE_PUBKEYTYPE:
             return "Public key version reserved for soft-fork upgrades";
+        case SCRIPT_ERR_PQ_WITNESS_SIZE:
+            return "Post-quantum spend must have exactly a signature and a key of the right sizes";
+        case SCRIPT_ERR_PQ_UNKNOWN_ALG:
+            return "Unknown post-quantum signature algorithm";
+        case SCRIPT_ERR_PQ_KEY_MISMATCH:
+            return "Post-quantum key does not match the output";
+        case SCRIPT_ERR_PQ_SIG:
+            return "Invalid post-quantum signature";
         case SCRIPT_ERR_PUBKEYTYPE:
             return "Public key is neither compressed or uncompressed";
         case SCRIPT_ERR_CLEANSTACK:

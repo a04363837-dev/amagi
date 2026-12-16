@@ -157,6 +157,7 @@ public:
         DeploymentOptions dep_opts{};
         bool fastprune{false};
         bool enforce_bip94{false};
+        std::optional<int> amagi_pq_height{}; //!< AMAGI: -amagipqheight (regtest only)
     };
 
     struct MainNetOptions {

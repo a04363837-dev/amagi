@@ -150,6 +150,7 @@ public:
         // release 0.2.0 about two weeks ahead (~40,500 blocks after height 12,481). Nodes must upgrade before it.
         consensus.amagiAntispamAnchorHeight = 53'000;
         consensus.amagiFreeTxSizeHeight = 60'000;
+        consensus.amagiPQHeight = 90'000;
         // ASERT half-life: 1 hour (120 blocks). The difficulty doubles for each hour the chain is ahead of its time
         // schedule and halves for each hour behind. Trade-off (contrib/amagi/asert_params_sim.py): 1 h halves the
         // recovery time after hashrate leaves (x10 drop: back within 10% in ~6 h instead of ~11 h; a 2^18 cliff: ~19 h
@@ -597,6 +598,7 @@ public:
         consensus.fStrictChainId = true;
         consensus.amagiAntispamAnchorHeight = 0; // AMAGI anti-spam v2 active from genesis on regtest (for testing)
         consensus.amagiFreeTxSizeHeight = 0;
+        consensus.amagiPQHeight = opts.amagi_pq_height.value_or(0);
         consensus.fPowAllowMinDifficultyBlocks = true;
         consensus.enforce_BIP94 = opts.enforce_bip94;
         consensus.fPowNoRetargeting = true;

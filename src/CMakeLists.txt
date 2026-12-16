@@ -63,6 +63,7 @@ add_dependencies(amagi_clientversion generate_build_info)
 
 add_subdirectory(crypto)
 add_subdirectory(argon2)
+add_subdirectory(crypto/pq)
 add_subdirectory(util)
 if(ENABLE_IPC)
   add_subdirectory(ipc)
@@ -89,6 +90,8 @@ target_link_libraries(amagi_consensus
     core_interface
     amagi_crypto
     secp256k1
+  PUBLIC
+    amagi_pq
 )
 
 if(WITH_ZMQ)

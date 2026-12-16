@@ -11,6 +11,7 @@ add_library(amagi_wallet STATIC EXCLUDE_FROM_ALL
   db.cpp
   dump.cpp
   export.cpp
+  pq.cpp
   external_signer_scriptpubkeyman.cpp
   feebumper.cpp
   fees.cpp
@@ -24,6 +25,7 @@ add_library(amagi_wallet STATIC EXCLUDE_FROM_ALL
   rpc/encrypt.cpp
   rpc/signmessage.cpp
   rpc/spend.cpp
+  rpc/pq.cpp
   rpc/transactions.cpp
   rpc/util.cpp
   rpc/wallet.cpp

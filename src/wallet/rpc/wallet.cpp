@@ -1117,6 +1117,9 @@ RPCMethod psbtbumpfee();
 RPCMethod send();
 RPCMethod sendall();
 RPCMethod sendfree();
+RPCMethod getnewpqaddress();
+RPCMethod getpqinfo();
+RPCMethod migratetopq();
 RPCMethod walletprocesspsbt();
 RPCMethod walletcreatefundedpsbt();
 RPCMethod signrawtransactionwithwallet();
@@ -1190,6 +1193,9 @@ std::span<const CRPCCommand> GetWalletRPCCommands()
         {"wallet", &simulaterawtransaction},
         {"wallet", &sendall},
         {"wallet", &sendfree},
+        {"wallet", &getnewpqaddress},
+        {"wallet", &getpqinfo},
+        {"wallet", &migratetopq},
         {"wallet", &unloadwallet},
         {"wallet", &walletcreatefundedpsbt},
 #ifdef ENABLE_EXTERNAL_SIGNER
